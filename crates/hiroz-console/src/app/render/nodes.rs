@@ -55,7 +55,7 @@ impl App {
         let name = name.clone();
         let namespace = namespace.clone();
 
-        let graph = self.core.graph.lock();
+        let graph = &self.core.graph;
 
         let node_key = (namespace.clone(), name.clone());
         let publishers =

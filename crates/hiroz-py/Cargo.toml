@@ -2,6 +2,7 @@
 name = "hiroz-py"
 version.workspace = true
 edition.workspace = true
+publish = false
 
 [lib]
 name = "_native"
@@ -18,6 +19,7 @@ lyrical = ["hiroz/lyrical"]
 [dependencies]
 pyo3 = { workspace = true }
 hiroz = { path = "../hiroz", default-features = false }
+hiroz-schema = { workspace = true }
 hiroz-cdr = { workspace = true }
 hiroz-msgs = { path = "../hiroz-msgs", features = [
   "python_registry",

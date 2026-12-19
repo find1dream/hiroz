@@ -1,8 +1,369 @@
 //! Input handling and filter functionality
 
-use super::App;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use super::{App, FocusPane, PAGE_SCROLL_AMOUNT, Panel, QUICK_MEASURE_DURATION_SECS};
+
+/// Handle a single key event. Returns `true` if the application should quit.
+pub async fn handle_key(
+    app: &mut App,
+    key: KeyEvent,
+) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        return Ok(true);
+    }
+
+    if app.filter_mode {
+        match key.code {
+            KeyCode::Esc | KeyCode::Enter => app.exit_filter_mode(),
+            KeyCode::Backspace => app.delete_filter_char(),
+            KeyCode::Left => app.move_filter_cursor_left(),
+            KeyCode::Right => app.move_filter_cursor_right(),
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.clear_filter()
+            }
+            KeyCode::Char(c) => app.enter_filter_char(c),
+            _ => {}
+        }
+        return Ok(false);
+    }
+
+    if app.show_help {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') => {
+                app.show_help = false;
+            }
+            _ => {}
+        }
+        return Ok(false);
+    }
+
+    // Interactive TUI-plugin input: when a tui/legacy plugin's output pane is
+    // focused, keystrokes go to the plugin as `key-action` events instead of
+    // driving the TUI. Ctrl-C (handled above) always quits; a few keys stay
+    // reserved so the user can always escape the pane.
+    if app.current_panel == Panel::Plugins
+        && app.focus_pane == FocusPane::Detail
+        && app.plugin_mgr.selected_is_tui()
+    {
+        match key.code {
+            KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') => {
+                app.focus_pane = FocusPane::List;
+            }
+            KeyCode::Tab => {
+                let next = app.current_panel.next();
+                app.set_panel(next);
+            }
+            KeyCode::BackTab => {
+                let prev = app.current_panel.prev();
+                app.set_panel(prev);
+            }
+            _ => {
+                if let Some(action) = key_to_action_string(key) {
+                    let idx = app.plugin_mgr.selected_index;
+                    app.plugin_mgr.dispatch_key_action(idx, action);
+                }
+            }
+        }
+        return Ok(false);
+    }
+
+    match key.code {
+        KeyCode::Char('q') => return Ok(true),
+        KeyCode::Char('?') => app.show_help = true,
+
+        KeyCode::Up | KeyCode::Char('k') => {
+            if app.focus_pane == FocusPane::List {
+                app.select_previous();
+                app.notify_topic_selected_to_plugins();
+            } else if app.current_panel == Panel::Measure {
+                // Scroll the echo buffer up
+                app.echo_scroll_up(1);
+            } else {
+                app.detail_state.selected_section = match app.detail_state.selected_section {
+                    super::DetailSection::Publishers => super::DetailSection::Clients,
+                    super::DetailSection::Subscribers => super::DetailSection::Publishers,
+                    super::DetailSection::Clients => super::DetailSection::Subscribers,
+                };
+                app.scroll_detail_up();
+            }
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            if app.focus_pane == FocusPane::List {
+                app.select_next();
+                app.notify_topic_selected_to_plugins();
+            } else if app.current_panel == Panel::Measure {
+                // Scroll the echo buffer down
+                app.echo_scroll_down(1);
+            } else {
+                app.detail_state.selected_section = match app.detail_state.selected_section {
+                    super::DetailSection::Publishers => super::DetailSection::Subscribers,
+                    super::DetailSection::Subscribers => super::DetailSection::Clients,
+                    super::DetailSection::Clients => super::DetailSection::Publishers,
+                };
+                app.scroll_detail_down();
+            }
+        }
+
+        // Vim-style half-page scroll for the echo pane (Measure, echo focused)
+        KeyCode::Char('u')
+            if key.modifiers.contains(KeyModifiers::CONTROL)
+                && app.current_panel == Panel::Measure
+                && app.focus_pane == FocusPane::Detail =>
+        {
+            let n = app.echo_half_page();
+            app.echo_scroll_up(n);
+        }
+        KeyCode::Char('d')
+            if key.modifiers.contains(KeyModifiers::CONTROL)
+                && app.current_panel == Panel::Measure
+                && app.focus_pane == FocusPane::Detail =>
+        {
+            let n = app.echo_half_page();
+            app.echo_scroll_down(n);
+        }
+        // Jump to top / bottom (follow tail) of the echo buffer
+        KeyCode::Char('g')
+            if app.current_panel == Panel::Measure && app.focus_pane == FocusPane::Detail =>
+        {
+            app.echo_scroll_up(usize::MAX);
+        }
+        KeyCode::Char('G')
+            if app.current_panel == Panel::Measure && app.focus_pane == FocusPane::Detail =>
+        {
+            app.echo_follow = true;
+        }
+        KeyCode::Left | KeyCode::Char('h') if app.focus_pane == FocusPane::Detail => {
+            app.focus_pane = FocusPane::List;
+        }
+        KeyCode::Right | KeyCode::Char('l') if app.focus_pane == FocusPane::List => {
+            app.focus_pane = FocusPane::Detail;
+        }
+
+        KeyCode::PageUp => {
+            if app.current_panel == Panel::Measure && app.focus_pane == FocusPane::Detail {
+                app.echo_scroll_up(app.echo_viewport.max(1));
+            } else {
+                for _ in 0..PAGE_SCROLL_AMOUNT {
+                    if app.focus_pane == FocusPane::List {
+                        app.select_previous();
+                    } else {
+                        app.scroll_detail_up();
+                    }
+                }
+            }
+        }
+        KeyCode::PageDown => {
+            if app.current_panel == Panel::Measure && app.focus_pane == FocusPane::Detail {
+                app.echo_scroll_down(app.echo_viewport.max(1));
+            } else {
+                for _ in 0..PAGE_SCROLL_AMOUNT {
+                    if app.focus_pane == FocusPane::List {
+                        app.select_next();
+                    } else {
+                        app.scroll_detail_down();
+                    }
+                }
+            }
+        }
+        KeyCode::Home => match app.current_panel {
+            Panel::Measure => app.measure_selected_index = 0,
+            Panel::Plugins => app.plugin_mgr.selected_index = 0,
+            _ => {
+                app.selected_index = 0;
+                app.detail_scroll = 0;
+            }
+        },
+        KeyCode::End => match app.current_panel {
+            Panel::Measure => {
+                app.measure_selected_index = app.monitor.measuring_topics.len().saturating_sub(1);
+            }
+            Panel::Plugins => {
+                app.plugin_mgr.selected_index =
+                    (app.plugin_mgr.count() + app.plugin_mgr.failed.len()).saturating_sub(1);
+            }
+            Panel::Topics => app.selected_index = app.filtered_topics().len().saturating_sub(1),
+            Panel::Nodes => app.selected_index = app.filtered_nodes().len().saturating_sub(1),
+            Panel::Services => {
+                app.selected_index = app.filtered_services().len().saturating_sub(1);
+            }
+        },
+
+        KeyCode::Tab => {
+            let next = app.current_panel.next();
+            app.set_panel(next);
+        }
+        KeyCode::BackTab => {
+            let prev = app.current_panel.prev();
+            app.set_panel(prev);
+        }
+        KeyCode::Char('1') => app.set_panel(Panel::Topics),
+        KeyCode::Char('2') => app.set_panel(Panel::Services),
+        KeyCode::Char('3') => app.set_panel(Panel::Nodes),
+        KeyCode::Char('4') => app.set_panel(Panel::Measure),
+        KeyCode::Char('5') => app.set_panel(Panel::Plugins),
+        KeyCode::Char('t') if app.current_panel == Panel::Plugins => {
+            let idx = app.plugin_mgr.selected_index;
+            app.plugin_mgr.dispatch_tick(idx);
+        }
+        KeyCode::Char('R') if app.current_panel == Panel::Plugins => {
+            app.reload_plugins();
+        }
+
+        KeyCode::Enter | KeyCode::Char(' ') => {
+            if app.focus_pane == FocusPane::Detail {
+                match app.current_panel {
+                    Panel::Nodes => {
+                        app.detail_state.publishers_expanded =
+                            !app.detail_state.publishers_expanded;
+                    }
+                    _ => match app.detail_state.selected_section {
+                        super::DetailSection::Publishers => {
+                            app.detail_state.publishers_expanded =
+                                !app.detail_state.publishers_expanded;
+                        }
+                        super::DetailSection::Subscribers => {
+                            app.detail_state.subscribers_expanded =
+                                !app.detail_state.subscribers_expanded;
+                        }
+                        super::DetailSection::Clients => {
+                            app.detail_state.clients_expanded = !app.detail_state.clients_expanded;
+                        }
+                    },
+                }
+            } else {
+                app.focus_pane = FocusPane::Detail;
+            }
+        }
+
+        KeyCode::Esc if app.focus_pane == FocusPane::Detail => {
+            app.focus_pane = FocusPane::List;
+        }
+
+        KeyCode::Char('/') => app.enter_filter_mode(),
+
+        KeyCode::Char('r') => {
+            if app.current_panel == Panel::Measure {
+                app.clear_measuring_topics();
+            } else if app.current_panel == Panel::Topics
+                && let Some((topic, _)) = app.filtered_topics().get(app.selected_index)
+            {
+                let topic = topic.clone();
+                app.status_message = format!("Measuring rate for {}...", topic);
+                match app
+                    .quick_measure_rate(&topic, QUICK_MEASURE_DURATION_SECS)
+                    .await
+                {
+                    Ok(rate) => {
+                        app.set_temp_status(format!("{}: {:.1} Hz", topic, rate));
+                    }
+                    Err(e) => {
+                        app.set_temp_status(format!("Rate measurement failed: {}", e));
+                    }
+                }
+            }
+        }
+
+        KeyCode::Char('m') => match app.current_panel {
+            Panel::Topics => {
+                if let Some((topic, _)) = app.filtered_topics().get(app.selected_index) {
+                    let topic = topic.clone();
+                    app.toggle_measuring_topic(&topic).await;
+                }
+            }
+            Panel::Services => {
+                if let Some((service, _)) = app.filtered_services().get(app.selected_index) {
+                    let service = service.clone();
+                    app.toggle_measuring_topic(&service).await;
+                }
+            }
+            Panel::Nodes => {
+                app.set_temp_status("Use Topics tab to add topics to measurement".to_string());
+            }
+            Panel::Measure | Panel::Plugins => {}
+        },
+
+        KeyCode::Char('S') => {
+            app.take_screenshot = true;
+        }
+
+        KeyCode::Char('e') => {
+            let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
+            let filename = format!("hiroz-rates_{}.csv", timestamp);
+            match app.export_metrics(&filename) {
+                Ok(()) => {
+                    app.set_temp_status(format!("Exported to {}", filename));
+                }
+                Err(e) => {
+                    app.set_temp_status(format!("Export failed: {}", e));
+                }
+            }
+        }
+
+        KeyCode::Char('w') => match app.toggle_recording() {
+            Ok(msg) => {
+                app.set_temp_status(msg);
+            }
+            Err(e) => {
+                app.set_temp_status(format!("{}", e));
+            }
+        },
+
+        _ => {}
+    }
+
+    Ok(false)
+}
+
+/// Encode a key press as the string a TUI plugin receives in a `key-action`
+/// event. Printable chars pass through as-is; named keys use stable names
+/// (`Up`, `Enter`, `F5`, …); Ctrl/Alt are prefixed (`C-`, `A-`).
+fn key_to_action_string(key: KeyEvent) -> Option<String> {
+    let base = match key.code {
+        KeyCode::Char(c) => c.to_string(),
+        KeyCode::Enter => "Enter".to_string(),
+        KeyCode::Backspace => "Backspace".to_string(),
+        KeyCode::Delete => "Delete".to_string(),
+        KeyCode::Insert => "Insert".to_string(),
+        KeyCode::Up => "Up".to_string(),
+        KeyCode::Down => "Down".to_string(),
+        KeyCode::Left => "Left".to_string(),
+        KeyCode::Right => "Right".to_string(),
+        KeyCode::Home => "Home".to_string(),
+        KeyCode::End => "End".to_string(),
+        KeyCode::PageUp => "PageUp".to_string(),
+        KeyCode::PageDown => "PageDown".to_string(),
+        KeyCode::Tab => "Tab".to_string(),
+        KeyCode::BackTab => "BackTab".to_string(),
+        KeyCode::Esc => "Esc".to_string(),
+        KeyCode::F(n) => format!("F{n}"),
+        _ => return None,
+    };
+    let mut s = String::new();
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        s.push_str("C-");
+    }
+    if key.modifiers.contains(KeyModifiers::ALT) {
+        s.push_str("A-");
+    }
+    s.push_str(&base);
+    Some(s)
+}
 
 impl App {
+    /// When navigating the Topics panel, tell TUI plugins which topic is now
+    /// highlighted (`topic-selected`). Cheap no-op off the Topics panel or when
+    /// no TUI plugin is loaded.
+    pub fn notify_topic_selected_to_plugins(&mut self) {
+        if self.current_panel != Panel::Topics || self.plugin_mgr.tui_count() == 0 {
+            return;
+        }
+        if let Some((topic, _)) = self.filtered_topics().get(self.selected_index) {
+            let topic = topic.clone();
+            self.plugin_mgr.dispatch_topic_selected(topic);
+        }
+    }
+
     pub fn matches_filter(&self, filter_text: &str, item: &str) -> bool {
         if filter_text.is_empty() {
             true
@@ -84,5 +445,34 @@ impl App {
     pub fn enter_filter_mode(&mut self) {
         self.filter_mode = true;
         self.status_message = "Type to filter | Esc:exit Ctrl+U:clear Enter:apply".to_string();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::state::Panel;
+
+    #[test]
+    fn panel_tab_cycles() {
+        let mut p = Panel::Topics;
+        p = p.next();
+        assert_eq!(p, Panel::Services);
+        p = p.next();
+        assert_eq!(p, Panel::Nodes);
+        p = p.next();
+        assert_eq!(p, Panel::Measure);
+        p = p.next();
+        assert_eq!(p, Panel::Plugins);
+        p = p.next();
+        assert_eq!(p, Panel::Topics);
+    }
+
+    #[test]
+    fn panel_back_tab_cycles() {
+        let mut p = Panel::Topics;
+        p = p.prev();
+        assert_eq!(p, Panel::Plugins);
+        p = p.prev();
+        assert_eq!(p, Panel::Measure);
     }
 }

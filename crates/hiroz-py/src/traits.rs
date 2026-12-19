@@ -62,9 +62,12 @@ impl RawSubscriber for GenericSubWrapper {
             let queue = self.inner.queue.as_ref().ok_or_else(|| {
                 anyhow::anyhow!("Subscriber was built with callback, no queue available")
             })?;
+            // Map a queue timeout to the structured `Error::Timeout` so the
+            // Python layer can detect it via `hiroz::error::is_timeout` instead
+            // of sniffing the error message string.
             queue
                 .recv_timeout(t)
-                .ok_or_else(|| anyhow::anyhow!("Receive timeout"))
+                .ok_or_else(|| anyhow::Error::new(hiroz::error::Error::Timeout(t)))
         } else {
             self.inner.recv_serialized().map_err(|e| anyhow::anyhow!(e))
         }
@@ -126,7 +129,16 @@ impl RawClient for GenericClientWrapper {
             self.inner
                 .call_with_timeout(&request, timeout)
                 .await
-                .map_err(|e| anyhow::anyhow!("Failed to call service: {}", e))
+                .map_err(|e| {
+                    // Preserve the structured timeout so the Python layer can raise
+                    // `TimeoutError` instead of a generic exception. Any other error
+                    // keeps its message.
+                    if hiroz::error::is_timeout(&*e) {
+                        anyhow::Error::new(hiroz::error::Error::Timeout(timeout))
+                    } else {
+                        anyhow::anyhow!("Failed to call service: {}", e)
+                    }
+                })
         };
 
         let response = match tokio::runtime::Handle::try_current() {

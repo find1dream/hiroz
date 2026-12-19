@@ -10,6 +10,7 @@
 pub mod common;
 mod measure;
 mod nodes;
+mod plugins;
 mod services;
 mod topics;
 
@@ -133,11 +134,14 @@ impl App {
         } else {
             // Focus-aware hints with optional rate cache info
             let hint = self.get_status_hint();
-            if self.current_panel == Panel::Topics && !self.rate_cache.is_empty() {
+            if self.current_panel == Panel::Topics && !self.monitor.rate_cache.is_empty() {
                 let fresh_count = self
+                    .monitor
                     .rate_cache
                     .values()
-                    .filter(|c| Instant::now().duration_since(c.last_updated) < self.rate_cache_ttl)
+                    .filter(|c| {
+                        Instant::now().duration_since(c.last_updated) < self.monitor.rate_cache_ttl
+                    })
                     .count();
                 if fresh_count > 0 {
                     format!("{} | {} cached", hint, fresh_count)
@@ -172,6 +176,7 @@ impl App {
             ("2:Services", Panel::Services),
             ("3:Nodes", Panel::Nodes),
             ("4:Measure", Panel::Measure),
+            ("5:Plugins", Panel::Plugins),
         ];
 
         let mut spans = Vec::new();
@@ -287,7 +292,12 @@ impl App {
                 }
                 Panel::Measure => {
                     let items = self.render_measure_list_items(list_width);
-                    let total = self.measuring_topics.len();
+                    let total = self.monitor.measuring_topics.len();
+                    (items, total)
+                }
+                Panel::Plugins => {
+                    let total = self.plugin_count() + self.plugin_mgr.failed.len();
+                    let items = self.render_plugin_list_items();
                     (items, total)
                 }
             };
@@ -304,6 +314,7 @@ impl App {
             Panel::Services => "Services",
             Panel::Nodes => "Nodes",
             Panel::Measure => "Monitoring",
+            Panel::Plugins => "Plugins",
         };
         let title = if self.current_panel == Panel::Measure {
             format!(" {} ({}) ", panel_name, total_count)
@@ -344,6 +355,7 @@ impl App {
     fn render_detail(&mut self, f: &mut Frame, area: Rect) {
         match self.current_panel {
             Panel::Measure => self.render_measurement_panel(f, area),
+            Panel::Plugins => self.render_plugin_output(f, area),
             _ => {
                 let detail_text = match self.current_panel {
                     Panel::Topics => self.render_topic_detail(),

@@ -11,10 +11,43 @@
 #define hiroz_ZENOH_EVENT_ID_MAX 11
 
 /**
- * Default depth for KEEP_LAST when SYSTEM_DEFAULT (depth=0) is used
- * This matches ROS 2 and rmw_zenoh_cpp behavior
+ * `buffer_fields` value: the caller does not know whether the message type has a buffer field.
+ */
+#define hiroz_BUFFER_FIELDS_UNKNOWN 0
+
+/**
+ * `buffer_fields` value: the message type has no unbounded `uint8[]` or `char[]` field.
+ */
+#define hiroz_BUFFER_FIELDS_ABSENT 1
+
+/**
+ * `buffer_fields` value: the message type has an unbounded `uint8[]` or `char[]` field.
+ */
+#define hiroz_BUFFER_FIELDS_PRESENT 2
+
+/**
+ * Default depth for `KeepLast` when SYSTEM_DEFAULT (depth=0) is used.
+ * Matches rclcpp's default of 10. Note this is distinct from
+ * [`KEEP_ALL_CACHE_DEPTH`] below, which is the rmw_zenoh-aligned cap
+ * applied to `KeepAll` when mapped to zenoh-ext's `cache.max_samples`.
  */
 #define hiroz_DEFAULT_HISTORY_DEPTH 10
+
+/**
+ * Cache/history depth used when a TransientLocal endpoint carries
+ * `QosHistory::KeepAll` (no inherent depth) or `KeepLast(0)`.
+ *
+ * Matches rmw_zenoh_cpp's `RMW_ZENOH_DEFAULT_HISTORY_DEPTH = 42`
+ * (`rmw_zenoh_cpp/src/detail/qos.cpp:27`), which is the value
+ * rmw_zenoh's `best_available_qos` substitutes for a zero-valued
+ * `qos.depth` before passing it to
+ * `AdvancedPublisherOptions::CacheOptions::max_samples`.
+ *
+ * This is intentionally a *finite* cap that mirrors rmw_zenoh's
+ * pragmatic behaviour rather than the DDS KEEP_ALL spec's "keep
+ * everything" semantics.
+ */
+#define hiroz_KEEP_ALL_CACHE_DEPTH 42
 
 /**
  * Default shared memory pool size (10 MB).
@@ -28,6 +61,31 @@
  * Matches rmw_zenoh_cpp default for compatibility.
  */
 #define hiroz_DEFAULT_SHM_THRESHOLD 512
+
+/**
+ * Constant for ListParameters: recursively get parameters with unlimited depth.
+ */
+#define hiroz_DEPTH_RECURSIVE 0
+
+#define hiroz_NOT_SET 0
+
+#define hiroz_BOOL 1
+
+#define hiroz_INTEGER 2
+
+#define hiroz_DOUBLE 3
+
+#define hiroz_STRING 4
+
+#define hiroz_BYTE_ARRAY 5
+
+#define hiroz_BOOL_ARRAY 6
+
+#define hiroz_INTEGER_ARRAY 7
+
+#define hiroz_DOUBLE_ARRAY 8
+
+#define hiroz_STRING_ARRAY 9
 
 /**
  * Opaque action client handle for FFI
@@ -69,7 +127,9 @@ typedef struct hiroz_RawPublisher hiroz_RawPublisher;
 typedef struct hiroz_RawServiceClient hiroz_RawServiceClient;
 
 /**
- * Raw subscriber wrapper that keeps the zenoh subscriber alive
+ * Raw subscriber wrapper that keeps the zenoh subscriptions and the liveliness token alive.
+ *
+ * Dropping it stops them all. [`RawSubscriber::undeclare`] does the same and returns the first error.
  */
 typedef struct hiroz_RawSubscriber hiroz_RawSubscriber;
 
@@ -185,6 +245,11 @@ typedef struct hiroz_context_config_t {
    * Whether to enable logging
    */
   bool enable_logging;
+  /**
+   * Default namespace inherited by nodes created from this context (nullable).
+   * Added after all pre-existing fields to preserve ABI compatibility.
+   */
+  const char *namespace_;
 } hiroz_context_config_t;
 
 /**
@@ -294,6 +359,13 @@ typedef void (*hiroz_MessageCallback)(uintptr_t user_data, const uint8_t *data, 
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
+
+/**
+ * Return the breaking-change counter of the C ABI this library exports.
+ *
+ * The value changes only when an existing C symbol, struct layout or error code value changes incompatibly. It never changes for an addition. Probe for an added symbol instead of comparing numbers.
+ */
+uint32_t hiroz_abi_version(void);
 
 /**
  * Create an action client
@@ -506,6 +578,28 @@ int32_t hiroz_graph_node_exists(struct hiroz_context_t *ctx,
                                 const char *namespace_);
 
 /**
+ * Return the last error message of the calling thread, or NULL if none is recorded.
+ *
+ * The message is a hint for logging. A call signals failure only through its return value: a negative code, or NULL from a constructor. A NULL message never means success.
+ *
+ * Two functions return a positive value that is not a failure. `hiroz_graph_node_exists` returns 1 when the node exists. `hiroz_action_server_is_cancel_requested` returns 1 when a cancel was requested, and 0 for a null handle.
+ *
+ * The library records a message in two cases only. One is a warning routed through its FFI warning macro. The other is a null or non-UTF-8 string argument that a call rejects or skips.
+ *
+ * Many failures record no message, such as a null context or node handle, a `NullPointer` return, or a goal that the action server rejects. An unknown buffer group in `hiroz_subscriber_create_with_group` also records none.
+ *
+ * A message can remain after a successful call. For example, `hiroz_context_create_with_config` succeeds yet records a message when `json_config` is not a JSON object. It does the same when an optional string is invalid, or an element of `connect_endpoints` or `remap_rules` is NULL or invalid. A successful call never clears the message. Call `hiroz_last_error_clear` to clear it.
+ *
+ * The message is thread-local. The pointer stays valid until one of three events on the same thread. These are the next call that records a message, a call to `hiroz_last_error_clear`, and the exit of the thread. Copy the message before then. Do not free it.
+ */
+const char *hiroz_last_error_message(void);
+
+/**
+ * Discard the last error message of the calling thread.
+ */
+void hiroz_last_error_clear(void);
+
+/**
  * Create a new node (simple API)
  *
  * # Safety
@@ -630,8 +724,8 @@ int32_t hiroz_service_client_destroy(struct hiroz_service_client_t *client);
 
 /**
  * Wait until at least one matching service server is visible in the graph,
- * or `timeout_ms` elapses. Returns 0 if ready, -10 (ServiceTimeout) on
- * timeout, -1 (NullPointer) if `client_handle` is null.
+ * or `timeout_ms` elapses. Returns `Success` (0) if ready, `ServiceTimeout`
+ * (-10) on timeout, `NullPointer` (-1) if `client` is null.
  */
 int32_t hiroz_service_client_wait_for_service(struct hiroz_service_client_t *client_handle,
                                               uint64_t timeout_ms);
@@ -660,6 +754,9 @@ int32_t hiroz_service_server_destroy(struct hiroz_service_server_t *server);
 /**
  * Create a subscriber with callback (default QoS)
  *
+ * The subscriber joins rmw_zenoh's CPU buffer group, as `hiroz_subscriber_create_with_qos`
+ * does. Use `hiroz_subscriber_create_with_group` to choose.
+ *
  * # Safety
  * `node` must be a valid node pointer. `topic`, `type_name`, and `type_hash`
  * must be valid C strings. `callback` must be a valid function pointer.
@@ -675,6 +772,11 @@ struct hiroz_subscriber_t *hiroz_subscriber_create(struct hiroz_node_t *node,
 /**
  * Create a subscriber with callback and QoS profile
  *
+ * The subscriber uses the node default for rmw_zenoh's CPU buffer group. A C node always has
+ * the default, `BufferGroup::Auto`, so the subscriber joins. The exception is a QoS that
+ * rmw_zenoh does not serve on the group key (transient-local): that subscriber stays out. Use
+ * `hiroz_subscriber_create_with_group` to choose.
+ *
  * # Safety
  * `node` must be a valid node pointer. `topic`, `type_name`, and `type_hash`
  * must be valid C strings. `callback` must be a valid function pointer.
@@ -689,7 +791,68 @@ struct hiroz_subscriber_t *hiroz_subscriber_create_with_qos(struct hiroz_node_t 
                                                             const struct hiroz_qos_profile_t *qos);
 
 /**
+ * Create a subscriber with callback, QoS profile and a buffer group choice
+ *
+ * `group` is `0` to stay out of rmw_zenoh's CPU buffer group, `1` to join it, or `2` to
+ * join it as `hiroz_subscriber_create_with_qos` does. A subscriber has no message
+ * definition here, so `1` and `2` join the same way. A subscriber that joins announces
+ * `backends:cpu:` and receives from both the base key and the group key. Any other value is an
+ * error: the function returns null, with a warning in the log when logging is on. A QoS that
+ * rmw_zenoh does not serve on the group key (transient-local) stays out whatever `group` says.
+ * A subscriber that stays out declares no liveliness token, so ROS tools do not list it and a
+ * publisher does not learn that it exists.
+ *
+ * # Safety
+ * `node` must be a valid node pointer. `topic`, `type_name`, and `type_hash`
+ * must be valid C strings. `callback` must be a valid function pointer.
+ * `qos` may be null for default QoS. `user_data` is passed through to the callback.
+ * `hiroz_subscriber_destroy` does not wait for a callback that is running, so the caller must
+ * not free what `user_data` names until it knows that no callback is running.
+ */
+struct hiroz_subscriber_t *hiroz_subscriber_create_with_group(struct hiroz_node_t *node,
+                                                              const char *topic,
+                                                              const char *type_name,
+                                                              const char *type_hash,
+                                                              hiroz_MessageCallback callback,
+                                                              uintptr_t user_data,
+                                                              const struct hiroz_qos_profile_t *qos,
+                                                              int32_t group);
+
+/**
+ * Create a subscriber with callback and QoS profile, telling hiroz whether the message type
+ * has a buffer field.
+ *
+ * `buffer_fields` is one of `hiroz_BUFFER_FIELDS_UNKNOWN` (0), `hiroz_BUFFER_FIELDS_ABSENT` (1)
+ * and `hiroz_BUFFER_FIELDS_PRESENT` (2). Any other value makes the call log a warning and return
+ * null. The subscriber uses the node default for the buffer group, as
+ * `hiroz_subscriber_create_with_qos` does, and a C node has the default `Auto`. Under `Auto`,
+ * `UNKNOWN` and `PRESENT` join the CPU buffer group. `ABSENT` stays out: it declares the base
+ * key only and no liveliness token, so ROS tools do not list it. A subscriber with a
+ * transient-local QoS stays out under every value. Pass `ABSENT` only when the type has no
+ * unbounded `uint8[]` or `char[]` field, directly or nested. On a buffer topic the subscriber
+ * then receives nothing, without an error, and no token form fixes that on a released
+ * `rmw_zenoh_cpp`.
+ *
+ * # Safety
+ * `node` must be a valid node pointer. `topic`, `type_name`, and `type_hash`
+ * must be valid C strings. `callback` must be a valid function pointer.
+ * `qos` may be null for default QoS. `user_data` is passed through to the callback.
+ * `hiroz_subscriber_destroy` does not wait for a callback that is running, so the caller must
+ * not free what `user_data` names until it knows that no callback is running.
+ */
+struct hiroz_subscriber_t *hiroz_subscriber_create_with_buffer_fields(struct hiroz_node_t *node,
+                                                                      const char *topic,
+                                                                      const char *type_name,
+                                                                      const char *type_hash,
+                                                                      hiroz_MessageCallback callback,
+                                                                      uintptr_t user_data,
+                                                                      const struct hiroz_qos_profile_t *qos,
+                                                                      int32_t buffer_fields);
+
+/**
  * Destroy a subscriber
+ *
+ * The call does not wait for a callback that is running. It can return while one still runs.
  *
  * # Safety
  * `sub` must be a valid subscriber pointer or null.

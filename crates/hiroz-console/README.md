@@ -6,6 +6,6 @@ Keep this file minimal. Point readers to the book.
 
 # hiroz-console
 
-ROS 2 monitoring and introspection tool (TUI/Web).
+Plugin platform and TUI (`hu`) for the hiroz ROS 2 ecosystem.
 
-**📚 [Full Documentation](https://zettascalelabs.github.io/hiroz/tools/console/)**
+**📚 [Full Documentation](https://zettascalelabs.github.io/hiroz/tools/hu/)**

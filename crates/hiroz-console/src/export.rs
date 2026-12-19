@@ -33,7 +33,7 @@ async fn export_json(
     path: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let json = {
-        let graph = core.graph.lock();
+        let graph = &core.graph;
         let snapshot = graph.snapshot(core.domain_id);
         serde_json::to_string_pretty(&snapshot)?
     };
@@ -46,7 +46,7 @@ async fn export_dot(
     core: &CoreEngine,
     path: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let graph = core.graph.lock();
+    let graph = &core.graph;
     let mut dot = String::from("digraph ROS_Graph {\n");
     dot.push_str("  rankdir=LR;\n");
     dot.push_str("  node [shape=box];\n\n");

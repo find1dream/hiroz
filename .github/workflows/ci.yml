@@ -31,7 +31,42 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  # Rust toolchain of the macOS jobs. The rust-cache key includes the Rust
+  # version, so a moving `stable` changes the key whenever the runner image
+  # changes it. Keep this equal to the Rust pin in flake.nix.
+  MACOS_RUST_TOOLCHAIN: 1.100.1
+  # Rust toolchain that builds the hu WASM plugins. The wasm32-wasip2 std of a
+  # newer rustc imports a newer WASI than the wasmtime inside hiroz-console
+  # provides, and it then cannot load the plugin. Raise this only together with
+  # the wasmtime version in crates/hiroz-console/Cargo.toml. release.yml and
+  # `rustToolchainWasm` in flake.nix carry the same pin.
+  WASM_PLUGIN_TOOLCHAIN: 1.91.0
+
 jobs:
+  release-notes:
+    name: Release-note breaking markers
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+
+      - name: Install Nushell
+        uses: hustcer/setup-nu@9215c80adb545a85c419d5085b76eb6d082f49e7  # v3
+        with:
+          version: "0.116.1"
+
+      - name: Install git-cliff
+        uses: taiki-e/install-action@d438492cf8a250514fa2d34b30bc3c0dc37c65ff  # v2
+        with:
+          tool: git-cliff@2.13.1
+
+      - name: Check breaking markers
+        run: nu scripts/test-cliff-breaking.nu
+
   formatting:
     name: Check Formatting
     runs-on: ubuntu-latest
@@ -40,17 +75,17 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
 
       - name: Install Nix
-        uses: cachix/install-nix-action@v31
+        uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24  # v31
         with:
           extra_nix_config: |
             extra-substituters = https://hiroz.cachix.org
             extra-trusted-public-keys = hiroz.cachix.org-1:wKJuqEckTG0DL3Df7Ly9OVsg5S5TGBHtvlPGs+vlqrY=
 
       - name: Setup Cachix
-        uses: cachix/cachix-action@v15
+        uses: cachix/cachix-action@ad2ddac53f961de1989924296a1f236fcfbaa4fc  # v15
         with:
           name: hiroz
           authToken: '${{ secrets.CACHIX_AUTH_TOKEN }}'
@@ -58,6 +93,21 @@ jobs:
 
       - name: Check formatting
         run: nix build .#checks.x86_64-linux.pre-commit-check -L
+
+  apt-retry:
+    name: CI apt wrapper
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+
+      # Interop runs this wrapper, but only its success path. This runs the
+      # retries, the mirror switch and the guards. See hiroz#308.
+      - name: Test the apt retry wrapper
+        run: ./scripts/ci/test-apt-retry.sh
 
   no-ros-test:
     name: ROS-independent Test (${{ matrix.os }})
@@ -71,24 +121,24 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
 
       # Linux-specific setup
       - name: Free Disk Space (Ubuntu)
         if: runner.os == 'Linux'
-        uses: jlumbroso/free-disk-space@main
+        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be  # main
         with:
           large-packages: true
-          tool-cache: false
-          android: false
-          dotnet: false
-          haskell: false
-          docker-images: false
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          docker-images: true
           swap-storage: false
 
       - name: Install Nix (Linux)
         if: runner.os == 'Linux'
-        uses: cachix/install-nix-action@v31
+        uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24  # v31
         with:
           extra_nix_config: |
             extra-substituters = https://hiroz.cachix.org
@@ -96,7 +146,7 @@ jobs:
 
       - name: Setup Cachix (Linux)
         if: runner.os == 'Linux'
-        uses: cachix/cachix-action@v15
+        uses: cachix/cachix-action@ad2ddac53f961de1989924296a1f236fcfbaa4fc  # v15
         with:
           name: hiroz
           authToken: '${{ secrets.CACHIX_AUTH_TOKEN }}'
@@ -109,6 +159,13 @@ jobs:
           chmod +x scripts/test-pure-rust.nu
 
       - name: Setup nix environment (Linux)
+        # `nix print-dev-env` has no internal timeout: a substituter fetch that
+        # stalls hangs until GitHub's 6h job limit. Observed healthy range is
+        # 34-63s, so 20m is ~19x headroom while turning a stall into a fast,
+        # re-runnable failure. A cold cache after a flake.lock bump that needs
+        # real source builds will exceed this -- that should surface as a
+        # failure telling you to populate cachix, not run silently for hours.
+        timeout-minutes: 20
         if: runner.os == 'Linux'
         run: |
           nix print-dev-env '.#pureRust-ci' --accept-flake-config > /tmp/nix-dev-env.sh
@@ -117,9 +174,10 @@ jobs:
       # macOS-specific setup
       - name: Install Rust toolchain (macOS)
         if: runner.os == 'macOS'
-        uses: actions-rust-lang/setup-rust-toolchain@v1
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659  # v1
         with:
-          toolchain: stable
+          cache: false
+          toolchain: ${{ env.MACOS_RUST_TOOLCHAIN }}
           components: clippy, rustfmt
 
       - name: Install dependencies (macOS)
@@ -130,15 +188,16 @@ jobs:
 
       - name: Install cargo-nextest (macOS)
         if: runner.os == 'macOS'
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@d438492cf8a250514fa2d34b30bc3c0dc37c65ff  # v2
         with:
           tool: cargo-nextest
 
       # Common setup
       - name: Setup Rust cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2
         with:
           shared-key: ${{ runner.os }}-pureRust-test
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Set environment variables (macOS)
         if: runner.os == 'macOS'
@@ -170,28 +229,28 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
 
       - name: Free Disk Space (Ubuntu)
-        uses: jlumbroso/free-disk-space@main
+        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be  # main
         with:
           large-packages: true
-          tool-cache: false
-          android: false
-          dotnet: false
-          haskell: false
-          docker-images: false
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          docker-images: true
           swap-storage: false
 
       - name: Install Nix (Linux)
-        uses: cachix/install-nix-action@v31
+        uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24  # v31
         with:
           extra_nix_config: |
             extra-substituters = https://hiroz.cachix.org
             extra-trusted-public-keys = hiroz.cachix.org-1:wKJuqEckTG0DL3Df7Ly9OVsg5S5TGBHtvlPGs+vlqrY=
 
       - name: Setup Cachix
-        uses: cachix/cachix-action@v15
+        uses: cachix/cachix-action@ad2ddac53f961de1989924296a1f236fcfbaa4fc  # v15
         with:
           name: hiroz
           authToken: '${{ secrets.CACHIX_AUTH_TOKEN }}'
@@ -203,14 +262,22 @@ jobs:
           chmod +x scripts/test-pure-rust.nu
 
       - name: Setup nix environment (Linux)
+        # `nix print-dev-env` has no internal timeout: a substituter fetch that
+        # stalls hangs until GitHub's 6h job limit. Observed healthy range is
+        # 34-63s, so 20m is ~19x headroom while turning a stall into a fast,
+        # re-runnable failure. A cold cache after a flake.lock bump that needs
+        # real source builds will exceed this -- that should surface as a
+        # failure telling you to populate cachix, not run silently for hours.
+        timeout-minutes: 20
         run: |
           nix print-dev-env '.#pureRust-ci' --accept-flake-config > /tmp/nix-dev-env.sh
           echo "export CI=true" >> /tmp/nix-dev-env.sh
 
       - name: Setup Rust cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2
         with:
           shared-key: ${{ runner.os }}-pureRust-shm
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: SHM tests
         run: |
@@ -228,28 +295,28 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
 
       - name: Free Disk Space (Ubuntu)
-        uses: jlumbroso/free-disk-space@main
+        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be  # main
         with:
           large-packages: true
-          tool-cache: false
-          android: false
-          dotnet: false
-          haskell: false
-          docker-images: false
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          docker-images: true
           swap-storage: false
 
       - name: Install Nix
-        uses: cachix/install-nix-action@v31
+        uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24  # v31
         with:
           extra_nix_config: |
             extra-substituters = https://hiroz.cachix.org
             extra-trusted-public-keys = hiroz.cachix.org-1:wKJuqEckTG0DL3Df7Ly9OVsg5S5TGBHtvlPGs+vlqrY=
 
       - name: Setup Cachix
-        uses: cachix/cachix-action@v15
+        uses: cachix/cachix-action@ad2ddac53f961de1989924296a1f236fcfbaa4fc  # v15
         with:
           name: hiroz
           authToken: '${{ secrets.CACHIX_AUTH_TOKEN }}'
@@ -259,36 +326,48 @@ jobs:
         run: nix profile install nixpkgs#nushell
 
       - name: Setup nix environment
+        # `nix print-dev-env` has no internal timeout: a substituter fetch that
+        # stalls hangs until GitHub's 6h job limit. Observed healthy range is
+        # 34-63s, so 20m is ~19x headroom while turning a stall into a fast,
+        # re-runnable failure. A cold cache after a flake.lock bump that needs
+        # real source builds will exceed this -- that should surface as a
+        # failure telling you to populate cachix, not run silently for hours.
+        timeout-minutes: 20
         run: |
           nix print-dev-env '.#pureRust-ci' --accept-flake-config > /tmp/nix-dev-env.sh
           echo "export CI=true" >> /tmp/nix-dev-env.sh
 
       - name: Setup Rust cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2
         with:
           shared-key: ubuntu-latest-coverage
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@d438492cf8a250514fa2d34b30bc3c0dc37c65ff  # v2
         with:
           tool: cargo-llvm-cov
 
       - name: Run coverage
         run: |
           source /tmp/nix-dev-env.sh
+          # Without its features hiroz-tests compiles to empty binaries, so
+          # coverage taken blind under-reports the paths they exercise.
           cargo llvm-cov \
             -p hiroz -p hiroz-codegen -p hiroz-cdr -p hiroz-protocol -p hiroz-schema \
             -p hiroz-tests \
+            --features hiroz-tests/ros-msgs,hiroz-tests/jazzy \
             -j4 \
             --lcov --output-path lcov.info
         shell: bash
 
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v4
+        uses: codecov/codecov-action@b9fd7d16f6d7d1b5d2bec1a2887e65ceed900238  # v4
+        continue-on-error: true
         with:
           files: lcov.info
           token: ${{ secrets.CODECOV_TOKEN }}
-          fail_ci_if_error: true
+          fail_ci_if_error: false
 
   no-ros-checks:
     name: ROS-independent Checks (${{ matrix.os }})
@@ -302,13 +381,16 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
 
       # Linux-specific setup
       - name: Free Disk Space (Ubuntu)
         if: runner.os == 'Linux'
-        uses: jlumbroso/free-disk-space@main
+        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be  # main
         with:
+          # The pure-Rust checks only need the large preinstalled packages.
+          # Keep the runner tool cache and unrelated language/container images
+          # intact so this cleanup does not spend several minutes deleting them.
           large-packages: true
           tool-cache: false
           android: false
@@ -319,7 +401,7 @@ jobs:
 
       - name: Install Nix (Linux)
         if: runner.os == 'Linux'
-        uses: cachix/install-nix-action@v31
+        uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24  # v31
         with:
           extra_nix_config: |
             extra-substituters = https://hiroz.cachix.org
@@ -327,7 +409,7 @@ jobs:
 
       - name: Setup Cachix (Linux)
         if: runner.os == 'Linux'
-        uses: cachix/cachix-action@v15
+        uses: cachix/cachix-action@ad2ddac53f961de1989924296a1f236fcfbaa4fc  # v15
         with:
           name: hiroz
           authToken: '${{ secrets.CACHIX_AUTH_TOKEN }}'
@@ -340,6 +422,13 @@ jobs:
           chmod +x scripts/test-pure-rust.nu
 
       - name: Setup nix environment (Linux)
+        # `nix print-dev-env` has no internal timeout: a substituter fetch that
+        # stalls hangs until GitHub's 6h job limit. Observed healthy range is
+        # 34-63s, so 20m is ~19x headroom while turning a stall into a fast,
+        # re-runnable failure. A cold cache after a flake.lock bump that needs
+        # real source builds will exceed this -- that should surface as a
+        # failure telling you to populate cachix, not run silently for hours.
+        timeout-minutes: 20
         if: runner.os == 'Linux'
         run: |
           nix print-dev-env '.#pureRust-ci' --accept-flake-config > /tmp/nix-dev-env.sh
@@ -348,9 +437,11 @@ jobs:
       # macOS-specific setup
       - name: Install Rust toolchain (macOS)
         if: runner.os == 'macOS'
-        uses: actions-rust-lang/setup-rust-toolchain@v1
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659  # v1
         with:
-          toolchain: stable
+          cache: false
+          toolchain: ${{ env.MACOS_RUST_TOOLCHAIN }}
+          target: wasm32-wasip2
           components: clippy, rustfmt
 
       - name: Install dependencies (macOS)
@@ -361,9 +452,10 @@ jobs:
 
       # Common setup
       - name: Setup Rust cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2
         with:
           shared-key: ${{ runner.os }}-pureRust-checks-v2
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Set environment variables (macOS)
         if: runner.os == 'macOS'
@@ -379,12 +471,36 @@ jobs:
           nu scripts/test-pure-rust.nu check-bundled-msgs
         shell: bash
 
-      - name: Check hiroz-console
+      - name: Check hu (hiroz-console)
         run: |
           if [ "$RUNNER_OS" == "Linux" ]; then
             source /tmp/nix-dev-env.sh
           fi
-          nu scripts/test-pure-rust.nu check-console
+          nu scripts/test-pure-rust.nu check-hu
+        shell: bash
+
+      # docs/tools/hu.md publishes an aarch64-apple-darwin tarball, and the
+      # release workflow has a macOS leg — but no `v*` tag has been cut since
+      # that leg was written, so nothing has ever confirmed `hu` builds,
+      # packages and runs on macOS. This job is already on a macOS runner and
+      # already compiles the crate, so proving the rest costs a few minutes
+      # and turns a published artifact name into a tested claim.
+      #
+      # Release profile deliberately: the release leg builds --release with
+      # web-plugins, and a debug build proving nothing about that is how an
+      # untested promise survives looking tested.
+      - name: hu packages and runs on macOS
+        if: runner.os == 'macOS'
+        run: |
+          set -e
+          nu scripts/build-hu-release.nu --binary-only --no-sums --out mac-dist
+          ls -l mac-dist
+          HUHOME="$RUNNER_TEMP/huhome-mac"
+          mkdir -p "$HUHOME/.local/bin"
+          tar -xzf mac-dist/hu-*-aarch64-apple-darwin.tar.gz -C "$HUHOME/.local/bin" hu
+          got=$(HOME="$HUHOME" "$HUHOME/.local/bin/hu" --version)
+          echo "macOS build reports: $got"
+          case "$got" in "hiroz-console "*) ;; *) echo "FAIL: no version from the macOS binary"; exit 1 ;; esac
         shell: bash
 
       - name: Check all examples
@@ -394,6 +510,14 @@ jobs:
           fi
           nu scripts/test-pure-rust.nu check-examples
         shell: bash
+      - name: Check rustdoc links
+        run: |
+          if [ "$RUNNER_OS" == "Linux" ]; then
+            source /tmp/nix-dev-env.sh
+          fi
+          nu scripts/test-pure-rust.nu check-rustdoc-links
+        shell: bash
+
 
       - name: Check distro feature flags
         run: |
@@ -411,6 +535,361 @@ jobs:
           nu scripts/test-pure-rust.nu clippy-hiroz-py
         shell: bash
 
+      - name: Check hiroz-py uv.lock is current
+        # `uv` comes from the pureRust-ci dev shell, which is only set up on Linux.
+        if: runner.os == 'Linux'
+        run: |
+          source /tmp/nix-dev-env.sh
+          cd crates/hiroz-py
+          uv lock --check
+        shell: bash
+
+      - name: Clippy (hiroz-tests, interop features)
+        run: |
+          if [ "$RUNNER_OS" == "Linux" ]; then
+            source /tmp/nix-dev-env.sh
+          fi
+          nu scripts/test-pure-rust.nu clippy-tests
+        shell: bash
+
+  hu-aarch64-cross:
+    name: hu cross-compiles for aarch64 Linux
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    # docs/tools/hu.md publishes an aarch64 Linux tarball. That it builds at
+    # all was established once, by hand on an aarch64 runner — hu pulls in
+    # wasmtime, rusqlite's bundled C, ring's assembly and axum, any of which
+    # could stop cross-compiling. Nothing guarded it afterwards, so the
+    # release leg would have found out at tag time.
+    #
+    # Deliberately build-and-package only, no execution: qemu-user is
+    # expensive to provision (it killed a whole job while still realizing)
+    # and running the binary is a separate question from whether the release
+    # artifact can be produced.
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87  # stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+
+      - name: Install cargo-zigbuild
+        uses: taiki-e/install-action@d438492cf8a250514fa2d34b30bc3c0dc37c65ff  # v2
+        with:
+          tool: cargo-zigbuild
+
+      - name: Install ziglang
+        run: pip install ziglang
+
+      - name: Install nushell
+        uses: hustcer/setup-nu@9215c80adb545a85c419d5085b76eb6d082f49e7  # v3
+        with:
+          version: "0.116.1"
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2
+        with:
+          shared-key: ubuntu-latest-hu-aarch64-cross
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Cross-build and package
+        shell: bash
+        run: |
+          set -e
+          TGT=aarch64-unknown-linux-gnu
+          cargo zigbuild --release --bin hiroz-console -p hiroz-console \
+            --features web-plugins --no-default-features --target "$TGT"
+          BIN="target/$TGT/release/hiroz-console"
+          # A cross build that silently emitted x86_64 would otherwise look
+          # exactly like success.
+          file "$BIN"
+          file "$BIN" | grep -q "ARM aarch64" || {
+            echo "FAIL: not an aarch64 binary"; exit 1; }
+          nu scripts/build-hu-release.nu --binary-only --binary-from "$BIN" \
+            --target "$TGT" --no-sums --out a64-dist
+          test -s "a64-dist/$(ls a64-dist | head -1)" || {
+            echo "FAIL: nothing packaged"; exit 1; }
+          tar -tzf a64-dist/hu-*-$TGT.tar.gz
+
+  hu-docs-repro:
+    name: hu docs reproduce from a download (ubuntu-latest)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    # Enforces the contract that every `hu` command in docs/tools/ is
+    # runnable by someone who only downloaded a release: it packages the
+    # artifacts, installs them into a scratch HOME with HU_PLUGIN_PATH unset,
+    # and executes the documented commands against that install.
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659  # v1
+        with:
+          cache: false
+          toolchain: ${{ env.WASM_PLUGIN_TOOLCHAIN }}
+          target: wasm32-wasip2
+
+      - name: Install Nushell
+        uses: hustcer/setup-nu@9215c80adb545a85c419d5085b76eb6d082f49e7  # v3
+        with:
+          version: '0.116.1'
+
+      - name: Install jq
+        run: sudo apt-get update && sudo apt-get install -y jq
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2
+        with:
+          shared-key: ubuntu-latest-hu-docs-repro
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # release.yml only ever runs on a `v*` tag, so no pull request exercises
+      # it. This is the one check those steps get before a tag is pushed, and
+      # it is deliberately pure string arithmetic — no runner, no network, no
+      # build — so it can run here. It encodes the tag-vs-asset-name split that
+      # a pre-release tag depends on, which is the defect that broke the first
+      # pre-release ever cut on the other channel.
+      - name: Release workflow version semantics
+        run: nu scripts/test-release-version-semantics.nu
+
+      - name: Installer refusal paths
+        run: bash scripts/test-install-hu.sh
+
+      - name: Package the release artifacts
+        run: nu scripts/build-hu-release.nu --out dist
+
+      - name: Install exactly as a user would, offline
+        run: |
+          set -e
+          HUHOME="$RUNNER_TEMP/huhome"
+          mkdir -p "$HUHOME"
+          HOME="$HUHOME" HU_PREFIX="$HUHOME/.local" sh scripts/install-hu.sh --offline dist
+          echo "HUHOME=$HUHOME" >> "$GITHUB_ENV"
+
+      # The traffic source is built from the tree, NOT taken from the artifact.
+      # `hu` cannot generate its own traffic (`hu meter pub` needs message
+      # definitions no release ships), so without an external publisher the
+      # suite measures an empty graph and every `hu meter` command degrades to
+      # "did the process start". This example stands in for the deployment hu
+      # is documented to observe.
+      - name: Build the traffic fixture
+        run: cargo build --release --example z_pubsub -p hiroz
+
+      - name: Reproduce the documented commands
+        run: |
+          set -e
+          unset HU_PLUGIN_PATH
+          HOME="$HUHOME" "$HUHOME/.local/bin/hu" router > router.log 2>&1 &
+          ROUTER_PID=$!
+          sleep 5
+          # A router that failed to bind is otherwise silent, and surfaces as a
+          # dozen unrelated-looking measurement failures further down. Fail here
+          # instead, where the message names the cause.
+          kill -0 "$ROUTER_PID" 2>/dev/null || {
+            echo "FAIL: router died on startup"; tail -10 router.log; exit 1; }
+          # --require-traffic so this can never silently degrade back into an
+          # exit-status check if the publisher argument is dropped.
+          # Status must not pass through a pipe.
+          # `set +e` around the run is not optional: with `set -e` active the
+          # shell exits ON the failing command, so `cat repro.log` never runs
+          # and the failure is reported with no output at all. Captured rc is
+          # worthless if the capture is unreachable.
+          set +e
+          nu scripts/test-hu-docs-repro.nu \
+            --home "$HUHOME" \
+            --publisher "${CARGO_TARGET_DIR:-$PWD/target}/release/examples/z_pubsub" \
+            --require-traffic > repro.log 2>&1
+          rc=$?
+          set -e
+          cat repro.log
+          echo "--- router.log ---"; tail -20 router.log || true
+          exit $rc
+
+  wasm-plugin-tests:
+    name: WASM Plugin Tests (ubuntu-latest)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+
+      - name: Free Disk Space (Ubuntu)
+        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be  # main
+        with:
+          large-packages: true
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          docker-images: true
+          swap-storage: false
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24  # v31
+        with:
+          extra_nix_config: |
+            extra-substituters = https://hiroz.cachix.org
+            extra-trusted-public-keys = hiroz.cachix.org-1:wKJuqEckTG0DL3Df7Ly9OVsg5S5TGBHtvlPGs+vlqrY=
+
+      - name: Setup Cachix
+        uses: cachix/cachix-action@ad2ddac53f961de1989924296a1f236fcfbaa4fc  # v15
+        with:
+          name: hiroz
+          authToken: '${{ secrets.CACHIX_AUTH_TOKEN }}'
+          skipPush: ${{ github.event_name == 'pull_request' }}
+
+      - name: Setup nix environment
+        # `nix print-dev-env` has no internal timeout: a substituter fetch that
+        # stalls hangs until GitHub's 6h job limit. Observed healthy range is
+        # 34-63s, so 20m is ~19x headroom while turning a stall into a fast,
+        # re-runnable failure. A cold cache after a flake.lock bump that needs
+        # real source builds will exceed this -- that should surface as a
+        # failure telling you to populate cachix, not run silently for hours.
+        timeout-minutes: 20
+        run: |
+          nix print-dev-env '.#pureRust-ci' --accept-flake-config > /tmp/nix-dev-env.sh
+          echo "export CI=true" >> /tmp/nix-dev-env.sh
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2
+        with:
+          shared-key: ubuntu-latest-wasm-plugin-tests
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run WASM plugin tests
+        run: |
+          source /tmp/nix-dev-env.sh
+          bash scripts/ci/hu-tests.sh
+
+  python-stubs-fresh:
+    name: Generated Python Stubs (ubuntu-latest)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+
+      - name: Free Disk Space (Ubuntu)
+        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be  # main
+        with:
+          large-packages: true
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          docker-images: true
+          swap-storage: false
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24  # v31
+        with:
+          extra_nix_config: |
+            extra-substituters = https://hiroz.cachix.org
+            extra-trusted-public-keys = hiroz.cachix.org-1:wKJuqEckTG0DL3Df7Ly9OVsg5S5TGBHtvlPGs+vlqrY=
+
+      - name: Setup Cachix
+        uses: cachix/cachix-action@ad2ddac53f961de1989924296a1f236fcfbaa4fc  # v15
+        with:
+          name: hiroz
+          authToken: '${{ secrets.CACHIX_AUTH_TOKEN }}'
+          skipPush: ${{ github.event_name == 'pull_request' }}
+
+      - name: Install Nushell
+        run: |
+          nix profile install nixpkgs#nushell
+          chmod +x scripts/test-pure-rust.nu
+
+      - name: Setup nix environment
+        run: |
+          nix print-dev-env '.#pureRust-ci' --accept-flake-config > /tmp/nix-dev-env.sh
+          echo "export CI=true" >> /tmp/nix-dev-env.sh
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2
+        with:
+          shared-key: ubuntu-latest-python-stubs
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # Deliberately does NOT restore the `python-tests` job's generated-types
+      # cache: a restored copy would be compared against the tree instead of a
+      # freshly generated one, and the check would report on the cache.
+      - name: Generated Python stubs are up to date
+        run: |
+          source /tmp/nix-dev-env.sh
+          nu scripts/test-pure-rust.nu check-python-stubs
+
+  ffi-header-fresh:
+    name: Generated FFI Header (ubuntu-latest)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+
+      - name: Free Disk Space (Ubuntu)
+        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be  # main
+        with:
+          large-packages: true
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          docker-images: true
+          swap-storage: false
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24  # v31
+        with:
+          extra_nix_config: |
+            extra-substituters = https://hiroz.cachix.org
+            extra-trusted-public-keys = hiroz.cachix.org-1:wKJuqEckTG0DL3Df7Ly9OVsg5S5TGBHtvlPGs+vlqrY=
+
+      - name: Setup Cachix
+        uses: cachix/cachix-action@ad2ddac53f961de1989924296a1f236fcfbaa4fc  # v15
+        with:
+          name: hiroz
+          authToken: '${{ secrets.CACHIX_AUTH_TOKEN }}'
+          skipPush: ${{ github.event_name == 'pull_request' }}
+
+      - name: Install Nushell
+        run: |
+          nix profile install nixpkgs#nushell
+          chmod +x scripts/test-pure-rust.nu
+
+      - name: Setup nix environment
+        run: |
+          nix print-dev-env '.#pureRust-ci' --accept-flake-config > /tmp/nix-dev-env.sh
+          echo "export CI=true" >> /tmp/nix-dev-env.sh
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2
+        with:
+          shared-key: ubuntu-latest-ffi-header
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # Its own job rather than a step in `go-tests`: that job has no Nix
+      # environment, and cbindgen has to come from the same dev shell the check
+      # runs in so a version skew cannot silently change the generated output.
+      - name: Generated FFI header is up to date
+        run: |
+          source /tmp/nix-dev-env.sh
+          nu scripts/test-pure-rust.nu check-ffi-header
+
+      - name: FFI last-error test
+        run: |
+          source /tmp/nix-dev-env.sh
+          nu scripts/test-pure-rust.nu test-ffi-last-error
+
   go-tests:
     name: Go Tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -421,27 +900,29 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
 
       - name: Install Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff  # v5
         with:
           go-version: '1.23'
 
       - name: Install Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@v1
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659  # v1
         with:
-          toolchain: stable
+          cache: false
+          toolchain: ${{ runner.os == 'macOS' && env.MACOS_RUST_TOOLCHAIN || 'stable' }}
 
       - name: Setup Rust cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2
         with:
           shared-key: ${{ runner.os }}-go-ffi
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install Nushell
-        uses: hustcer/setup-nu@v3
+        uses: hustcer/setup-nu@9215c80adb545a85c419d5085b76eb6d082f49e7  # v3
         with:
-          version: '0.102'
+          version: '0.116.1'
 
       - name: Go vet (static analysis)
         run: nu scripts/test-go.nu --vet-only
@@ -451,6 +932,33 @@ jobs:
 
       - name: Go FFI tests (hiroz unit tests)
         run: nu scripts/test-go.nu --ffi-only
+
+  packaged-embedded-msgs:
+    name: Packaged Embedded Messages (ubuntu-latest)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659  # v1
+        with:
+          cache: false
+          toolchain: stable
+
+      - name: Install Nushell
+        uses: hustcer/setup-nu@9215c80adb545a85c419d5085b76eb6d082f49e7  # v3
+        with:
+          version: '0.116.1'
+
+      - name: Layout check detects a bad layout
+        run: nu scripts/ci/check-embedded-msgs-packaged.nu self-test-layout
+
+      - name: A packaged build embeds the bundled messages
+        run: nu scripts/ci/check-embedded-msgs-packaged.nu
 
   python-tests:
     name: Python Tests (hiroz-py) (${{ matrix.distro }})
@@ -468,10 +976,21 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+
+      - name: Free Disk Space (Ubuntu)
+        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be  # main
+        with:
+          large-packages: true
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          docker-images: true
+          swap-storage: false
 
       - name: Install Nix
-        uses: cachix/install-nix-action@v31
+        uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24  # v31
         with:
           extra_nix_config: |
             extra-substituters = https://ros.cachix.org https://hiroz.cachix.org
@@ -479,7 +998,7 @@ jobs:
             extra-trusted-public-keys = hiroz.cachix.org-1:wKJuqEckTG0DL3Df7Ly9OVsg5S5TGBHtvlPGs+vlqrY=
 
       - name: Setup Cachix
-        uses: cachix/cachix-action@v15
+        uses: cachix/cachix-action@ad2ddac53f961de1989924296a1f236fcfbaa4fc  # v15
         with:
           name: hiroz
           authToken: '${{ secrets.CACHIX_AUTH_TOKEN }}'
@@ -495,17 +1014,28 @@ jobs:
           chmod +x scripts/test-python.nu
 
       - name: Setup nix environment
+        # `nix print-dev-env` has no internal timeout: a substituter fetch that
+        # stalls hangs until GitHub's 6h job limit. Observed healthy range is
+        # 34-63s, so 20m is ~19x headroom while turning a stall into a fast,
+        # re-runnable failure. A cold cache after a flake.lock bump that needs
+        # real source builds will exceed this -- that should surface as a
+        # failure telling you to populate cachix, not run silently for hours.
+        timeout-minutes: 20
         run: |
           nix print-dev-env '.#ros-${{ matrix.distro }}-ci' --accept-flake-config > /tmp/nix-dev-env.sh
           echo "export CI=true" >> /tmp/nix-dev-env.sh
 
       - name: Setup Rust cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2
         with:
           shared-key: ${{ matrix.distro }}-python
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Clean pyo3 build artifacts
+        run: find target -name 'build-script-build' -path '*pyo3-build-config*' -delete 2>/dev/null || true
 
       - name: Cache generated Python types
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4
         with:
           path: crates/hiroz-msgs/python/hiroz_msgs_py/types
           key: >-
@@ -571,10 +1101,21 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+
+      - name: Free Disk Space (Ubuntu)
+        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be  # main
+        with:
+          large-packages: true
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          docker-images: true
+          swap-storage: false
 
       - name: Install Nix
-        uses: cachix/install-nix-action@v31
+        uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24  # v31
         with:
           extra_nix_config: |
             extra-substituters = https://ros.cachix.org https://hiroz.cachix.org
@@ -582,7 +1123,7 @@ jobs:
             extra-trusted-public-keys = hiroz.cachix.org-1:wKJuqEckTG0DL3Df7Ly9OVsg5S5TGBHtvlPGs+vlqrY=
 
       - name: Setup Cachix
-        uses: cachix/cachix-action@v15
+        uses: cachix/cachix-action@ad2ddac53f961de1989924296a1f236fcfbaa4fc  # v15
         with:
           name: hiroz
           authToken: '${{ secrets.CACHIX_AUTH_TOKEN }}'
@@ -594,74 +1135,25 @@ jobs:
           chmod +x scripts/test-ros.nu
 
       - name: Setup nix environment
+        # `nix print-dev-env` has no internal timeout: a substituter fetch that
+        # stalls hangs until GitHub's 6h job limit. Observed healthy range is
+        # 34-63s, so 20m is ~19x headroom while turning a stall into a fast,
+        # re-runnable failure. A cold cache after a flake.lock bump that needs
+        # real source builds will exceed this -- that should surface as a
+        # failure telling you to populate cachix, not run silently for hours.
+        timeout-minutes: 20
         run: |
           nix print-dev-env '.#ros-${{ matrix.distro }}-ci' \
             --accept-flake-config > /tmp/nix-dev-env.sh
           echo "export CI=true" >> /tmp/nix-dev-env.sh
 
       - name: Setup Rust cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2
         with:
           shared-key: ${{ matrix.distro }}-ros-v2
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run ROS tests
         run: |
           source /tmp/nix-dev-env.sh
           nu scripts/test-ros.nu --distro ${{ matrix.distro }}
-
-  bridge-interop:
-    name: Bridge Interop (humble ↔ jazzy)
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    # Only run on push or non-draft PRs to save CI time
-    if: |
-      github.event_name == 'push' ||
-      github.event.pull_request.draft == false
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install Nix
-        uses: cachix/install-nix-action@v31
-        with:
-          extra_nix_config: |
-            extra-substituters = https://ros.cachix.org https://hiroz.cachix.org
-            extra-trusted-public-keys = ros.cachix.org-1:dSyZxI8geDCJrwgvCOHDoAfOm5sV1wCPjBkKL+38Rvo=
-            extra-trusted-public-keys = hiroz.cachix.org-1:wKJuqEckTG0DL3Df7Ly9OVsg5S5TGBHtvlPGs+vlqrY=
-
-      - name: Setup Cachix
-        uses: cachix/cachix-action@v15
-        with:
-          name: hiroz
-          authToken: '${{ secrets.CACHIX_AUTH_TOKEN }}'
-          skipPush: ${{ github.event_name == 'pull_request' }}
-
-      - name: Setup Rust cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: jazzy-bridge-interop
-
-      - name: Setup bridge interop nix environment
-        run: |
-          nix print-dev-env '.#ros-bridge-interop' \
-            --accept-flake-config > /tmp/nix-dev-env-jazzy.sh
-          echo "export CI=true" >> /tmp/nix-dev-env-jazzy.sh
-
-      - name: Build hiroz-bridge binary
-        run: |
-          source /tmp/nix-dev-env-jazzy.sh
-          cargo build -p hiroz-bridge --features jazzy -j4
-
-      - name: Run bridge unit tests
-        run: |
-          source /tmp/nix-dev-env-jazzy.sh
-          cargo test -p hiroz-bridge --features jazzy -j4
-
-      - name: Run bridge interop tests
-        run: |
-          source /tmp/nix-dev-env-jazzy.sh
-          cargo test -p hiroz-tests --test humble_jazzy_bridge \
-            --features jazzy,humble-jazzy-bridge-tests -j4 \
-            -- --nocapture 2>&1

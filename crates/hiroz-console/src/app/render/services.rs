@@ -60,7 +60,7 @@ impl App {
         let service = service.clone();
         let type_name = type_name.clone();
 
-        let graph = self.core.graph.lock();
+        let graph = &self.core.graph;
 
         let server_count = graph
             .get_entities_by_service(EndpointKind::Service, &service)

@@ -43,6 +43,7 @@
 pub mod action;
 /// Attachment helpers for carrying metadata alongside messages.
 pub mod attachment;
+mod buffer_group;
 /// Timestamp-indexed, capacity-bounded message cache.
 pub mod cache;
 mod common;
@@ -55,6 +56,8 @@ pub mod dynamic;
 pub mod encoding;
 /// Entity identity types (`TypeHash`, `TypeInfo`).
 pub mod entity;
+/// Structured error types (e.g. the timeout variant) shared across the API.
+pub mod error;
 /// Graph events emitted by the Zenoh network graph.
 pub mod event;
 #[cfg(feature = "ffi")]
@@ -63,10 +66,13 @@ pub mod ffi;
 pub mod graph;
 /// ROS 2 lifecycle node support (state machine, lifecycle publisher).
 pub mod lifecycle;
+/// Intra-process message bus (prototype): `Arc<T>` delivery without serialization.
+pub mod local_bus;
 /// Typed message wrappers and helpers.
 pub mod msg;
 /// ROS 2 node creation and management.
 pub mod node;
+mod options;
 /// Convenience re-exports for common hiroz types.
 pub mod prelude;
 /// Publishers and subscribers.
@@ -77,6 +83,8 @@ pub mod python_bridge;
 pub mod qos;
 /// Internal message queues.
 pub mod queue;
+/// Debug-time enforcement of "no user callback under a hiroz lock guard".
+pub mod reentrancy;
 /// Message type metadata traits (`WithTypeInfo`, etc.).
 pub mod ros_msg;
 /// ROS 2 service client and server.
@@ -101,11 +109,16 @@ pub mod utils;
 pub mod parameter;
 
 pub use attachment::GidArray;
+pub use buffer_group::BufferGroup;
 pub use entity::{TypeHash, TypeInfo};
 pub use hiroz_derive::MessageTypeInfo;
+pub use options::SubscriberOptions;
 pub use ros_msg::{ActionTypeInfo, MessageTypeInfo, ServiceTypeInfo, WithTypeInfo};
 pub use zbuf::ZBuf;
 pub use zenoh::Result;
+/// Re-exported so callers of `with_locality` need no direct `zenoh` dependency
+/// and cannot pick a different `zenoh` version than hiroz links.
+pub use zenoh::sample::Locality;
 
 /// Builds a configured object, consuming the builder.
 ///

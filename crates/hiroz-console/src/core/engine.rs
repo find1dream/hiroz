@@ -1,10 +1,9 @@
 use std::{
-    collections::HashMap,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use hiroz::{
@@ -24,21 +23,31 @@ use super::{events::SystemEvent, metrics::MetricsCollector};
 pub enum Backend {
     #[default]
     RmwZenoh,
-    Ros2Dds,
 }
 
 pub struct CoreEngine {
     pub session: Arc<zenoh::Session>,
-    pub graph: Arc<Mutex<Graph>>,
+    pub graph: Arc<Graph>,
     pub metrics: Arc<Mutex<MetricsCollector>>,
     pub event_tx: broadcast::Sender<SystemEvent>,
     pub domain_id: usize,
     pub router_addr: String,
     pub backend: Backend,
     pub is_connected: Arc<AtomicBool>,
+    // Held to keep liveliness tokens alive for the lifetime of CoreEngine.
     #[allow(dead_code)]
     pub context: Arc<ZContext>,
     pub node: Arc<ZNode>,
+    // AbortHandles for background tasks spawned by start_monitoring.
+    monitoring_tasks: Mutex<Vec<tokio::task::AbortHandle>>,
+}
+
+impl Drop for CoreEngine {
+    fn drop(&mut self) {
+        for handle in self.monitoring_tasks.lock().iter() {
+            handle.abort();
+        }
+    }
 }
 
 impl CoreEngine {
@@ -49,49 +58,42 @@ impl CoreEngine {
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let backend = backend.into();
 
-        // Initialize Zenoh session in client mode connected to the given router.
-        // Client mode is required for correct liveliness propagation with rmw_zenoh_cpp
-        // publishers: peer mode with multicast scouting does not reliably see liveliness
-        // tokens from rmw_zenoh_cpp nodes connected to the same router.
+        // Client mode connects directly to the known router and `zenoh::open`
+        // returns as soon as the link is up (~1ms). Peer mode instead runs
+        // scouting and blocks in `open` for up to `scouting.delay` (500ms); with
+        // hu opening two sessions (see KNOWN GAP below) that adds ~1s of startup,
+        // which pushed the subscriber past the short-lived-publisher windows in
+        // the CLI tests (`hu meter echo`) and dropped messages under peer mode.
+        // Client mode fits hu's role: a short-lived CLI attaching to a known
+        // router, not a mesh participant. Trade-off: a missing router is a hard
+        // failure here; `router_connect_hint` tells the user to start one.
         let mut config = zenoh::Config::default();
         config.insert_json5("mode", "\"client\"")?;
-        config.insert_json5("connect/endpoints", &format!("[\"{}\"]", router_addr))?;
+        let endpoints_json = serde_json::to_string(&[router_addr])
+            .map_err(|e| format!("failed to serialize router endpoint: {e}"))?;
+        config.insert_json5("connect/endpoints", &endpoints_json)?;
         config.insert_json5("scouting/multicast/enabled", "false")?;
 
-        let session = zenoh::open(config.clone())
-            .await
-            .map_err(|e| format!("Failed to initialize Zenoh session: {}", e))?;
+        let session = zenoh::open(config.clone()).await.map_err(|e| {
+            format!(
+                "{}\nunderlying error: {e}",
+                router_connect_hint(router_addr)
+            )
+        })?;
         let session = Arc::new(session);
 
-        // Initialize graph with backend-specific liveliness pattern and parser
-        let format = match backend {
-            Backend::RmwZenoh => hiroz_protocol::KeyExprFormat::RmwZenoh,
-            Backend::Ros2Dds => hiroz_protocol::KeyExprFormat::Ros2Dds,
+        // Initialize graph with RmwZenoh liveliness pattern
+        let format = hiroz_protocol::KeyExprFormat::RmwZenoh;
+        let pattern = format!("@ros2_lv/{domain_id}/**");
+        tracing::info!("Graph liveliness pattern: {}", pattern);
+        let (_liveliness_pattern, graph) = {
+            let fmt = format;
+            let g = Graph::new_with_pattern(&session, domain_id, pattern.clone(), move |ke| {
+                fmt.parse_liveliness(ke)
+            })?;
+            (pattern, g)
         };
-
-        let (_liveliness_pattern, graph) = match backend {
-            Backend::RmwZenoh => {
-                // RmwZenoh format: @ros2_lv/{domain_id}/**
-                let pattern = format!("@ros2_lv/{domain_id}/**");
-                tracing::info!("Graph liveliness pattern (RmwZenoh): {}", pattern);
-                let fmt = format;
-                let g = Graph::new_with_pattern(&session, domain_id, pattern.clone(), move |ke| {
-                    fmt.parse_liveliness(ke)
-                })?;
-                (pattern, g)
-            }
-            Backend::Ros2Dds => {
-                // Ros2Dds format: @/<zenoh_id>/@ros2_lv/**
-                let pattern = "@/*/@ros2_lv/**".to_string();
-                tracing::info!("Graph liveliness pattern (Ros2Dds): {}", pattern);
-                let fmt = format;
-                let g = Graph::new_with_pattern(&session, domain_id, pattern.clone(), move |ke| {
-                    fmt.parse_liveliness(ke)
-                })?;
-                (pattern, g)
-            }
-        };
-        let graph = Arc::new(Mutex::new(graph));
+        let graph = Arc::new(graph);
 
         // Create event bus
         let (event_tx, _) = broadcast::channel(1000);
@@ -99,7 +101,10 @@ impl CoreEngine {
         // Initialize metrics collector
         let metrics = Arc::new(Mutex::new(MetricsCollector::new()));
 
-        // Create ROS context for node creation
+        // KNOWN GAP: ZContextBuilder can't take an existing Arc<Session>, so this
+        // opens a second session alongside self.session (graph liveliness runs on
+        // self.session; ZNode pub/sub on the context's). Under load the two may
+        // order liveliness events differently. Needs ZContextBuilder::with_session.
         let context = hiroz::context::ZContextBuilder::default()
             .with_domain_id(domain_id)
             .with_zenoh_config(config)
@@ -122,9 +127,12 @@ impl CoreEngine {
             domain_id,
             router_addr: router_addr.to_string(),
             backend,
-            is_connected: Arc::new(AtomicBool::new(true)),
+            // Starts false; the connection poller (start_monitoring) and
+            // wait_for_router flip it true once a router is actually reachable.
+            is_connected: Arc::new(AtomicBool::new(false)),
             context,
             node,
+            monitoring_tasks: Mutex::new(Vec::new()),
         })
     }
 
@@ -154,12 +162,13 @@ impl CoreEngine {
 
     /// Create a dynamic subscriber for echoing a topic's messages.
     ///
-    /// Resolves the message schema from locally installed `.msg` files
-    /// (`$AMENT_PREFIX_PATH`) first — this works for any type, including custom
-    /// messages, without the publisher exposing a type description service — and
-    /// subscribes using the publisher's RIHS hash already known from the graph
-    /// (the schema is used only for decoding). Falls back to runtime
-    /// type-description discovery when the definition isn't installed locally.
+    /// Resolves the message schema from `.msg` files first (`HIROZ_MSG_PATH`,
+    /// then `$AMENT_PREFIX_PATH`, then the definitions built into this binary)
+    /// — this works for any type, including custom messages, without the
+    /// publisher exposing a type description service — and subscribes using the
+    /// publisher's RIHS hash already known from the graph (the schema is used
+    /// only for decoding). Falls back to runtime type-description discovery when
+    /// the definition can't be found locally.
     pub async fn create_echo_subscriber(
         &self,
         topic: &str,
@@ -185,9 +194,8 @@ impl CoreEngine {
 
     /// Look up a topic's ROS type name and RIHS01 hash from the graph.
     fn lookup_topic_type(&self, topic: &str) -> Option<(String, String)> {
-        let graph = self.graph.lock();
         for kind in [EndpointKind::Publisher, EndpointKind::Subscription] {
-            for ent in graph.get_entities_by_topic(kind, topic) {
+            for ent in self.graph.get_entities_by_topic(kind, topic) {
                 if let Some(ep) = entity_get_endpoint(&ent)
                     && let Some(ti) = &ep.type_info
                 {
@@ -199,50 +207,136 @@ impl CoreEngine {
     }
 
     pub async fn start_monitoring(&self) {
-        // Background task: Monitor graph changes
-        let graph = self.graph.clone();
-        let event_tx = self.event_tx.clone();
         let session = self.session.clone();
+        let event_tx = self.event_tx.clone();
         let is_connected = self.is_connected.clone();
+        let domain_id = self.domain_id;
 
-        tokio::spawn(async move {
-            let mut last_state: HashMap<String, String> = HashMap::new();
+        let ke = format!("@ros2_lv/{domain_id}/**");
+        let fmt = hiroz_protocol::KeyExprFormat::RmwZenoh;
 
+        // KNOWN GAP: this declares a second liveliness subscriber on the same
+        // @ros2_lv/{domain_id}/** pattern Graph::new_with_pattern already uses,
+        // so each token fires two callbacks (harmless but redundant). Can't share
+        // until hiroz::Graph exposes its liveliness callback or ZContextBuilder
+        // accepts an existing Arc<Session>.
+        let sub = match session
+            .liveliness()
+            .declare_subscriber(&ke)
+            .history(true)
+            .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::error!("Failed to declare liveliness subscriber: {e}");
+                return;
+            }
+        };
+
+        // Connection-check task: polls router presence every 5 seconds.
+        let session2 = session.clone();
+        let conn_handle = tokio::spawn(async move {
             loop {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-
-                // Check connection status by looking at routers info
-                let info = session.info();
-                let routers = info.routers_zid().await.count();
-                let connected = routers > 0;
+                let connected = session2.info().routers_zid().await.count() > 0;
                 is_connected.store(connected, Ordering::SeqCst);
-
-                let g = graph.lock();
-                let current_topics = g.get_topic_names_and_types();
-
-                // Detect new topics
-                for (topic, type_name) in &current_topics {
-                    if !last_state.contains_key(topic) {
-                        let _ = event_tx.send(SystemEvent::TopicDiscovered {
-                            topic: topic.clone(),
-                            type_name: type_name.clone(),
-                            timestamp: SystemTime::now(),
-                        });
-                    }
-                }
-
-                // Detect removed topics
-                for topic in last_state.keys() {
-                    if !current_topics.iter().any(|(t, _)| t == topic) {
-                        let _ = event_tx.send(SystemEvent::TopicRemoved {
-                            topic: topic.clone(),
-                            timestamp: SystemTime::now(),
-                        });
-                    }
-                }
-
-                last_state = current_topics.into_iter().collect();
+                tokio::time::sleep(Duration::from_secs(5)).await;
             }
         });
+        self.monitoring_tasks
+            .lock()
+            .push(conn_handle.abort_handle());
+
+        let lv_handle = tokio::spawn(async move {
+            while let Ok(sample) = sub.recv_async().await {
+                let appeared = sample.kind() == zenoh::sample::SampleKind::Put;
+                let Ok(entity) = fmt.parse_liveliness(sample.key_expr()) else {
+                    continue;
+                };
+
+                let now = SystemTime::now();
+                let event = match &entity {
+                    hiroz_protocol::Entity::Node(n) => {
+                        if appeared {
+                            SystemEvent::NodeDiscovered {
+                                namespace: n.namespace.clone(),
+                                name: n.name.clone(),
+                                timestamp: now,
+                            }
+                        } else {
+                            SystemEvent::NodeRemoved {
+                                namespace: n.namespace.clone(),
+                                name: n.name.clone(),
+                                timestamp: now,
+                            }
+                        }
+                    }
+                    hiroz_protocol::Entity::Endpoint(ep) => {
+                        let type_name = ep
+                            .type_info
+                            .as_ref()
+                            .map(|t| t.name.clone())
+                            .unwrap_or_default();
+                        match ep.kind {
+                            hiroz_protocol::EndpointKind::Publisher
+                            | hiroz_protocol::EndpointKind::Subscription => {
+                                if appeared {
+                                    SystemEvent::TopicDiscovered {
+                                        topic: ep.topic.clone(),
+                                        type_name,
+                                        timestamp: now,
+                                    }
+                                } else {
+                                    SystemEvent::TopicRemoved {
+                                        topic: ep.topic.clone(),
+                                        timestamp: now,
+                                    }
+                                }
+                            }
+                            hiroz_protocol::EndpointKind::Service
+                            | hiroz_protocol::EndpointKind::Client => {
+                                if appeared {
+                                    SystemEvent::ServiceDiscovered {
+                                        service: ep.topic.clone(),
+                                        type_name,
+                                        timestamp: now,
+                                    }
+                                } else {
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                };
+                let _ = event_tx.send(event);
+            }
+        });
+        self.monitoring_tasks.lock().push(lv_handle.abort_handle());
     }
+
+    /// Poll for a reachable router until one is seen or `timeout` elapses,
+    /// updating `is_connected`. Returns whether a router was found. Used by the
+    /// non-interactive modes to fail fast with a helpful hint when no router is
+    /// up; the TUI skips this and shows a disconnected banner instead.
+    pub async fn wait_for_router(&self, timeout: Duration) -> bool {
+        let start = Instant::now();
+        loop {
+            if self.session.info().routers_zid().await.count() > 0 {
+                self.is_connected.store(true, Ordering::SeqCst);
+                return true;
+            }
+            if start.elapsed() >= timeout {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+}
+
+/// Actionable hint shown when hu cannot reach a Zenoh router.
+pub fn router_connect_hint(router_addr: &str) -> String {
+    format!(
+        "could not connect to a Zenoh router at {router_addr}.\n\
+         Start one with `hiroz-console router` (in another terminal), or point hiroz-console at an \
+         existing router with `--connect <endpoint>` / HU_CONNECT."
+    )
 }

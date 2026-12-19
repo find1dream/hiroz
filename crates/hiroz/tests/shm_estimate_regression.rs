@@ -16,11 +16,11 @@
 
 use std::time::Duration;
 
-use hiroz::context::ZContextBuilder;
-use hiroz::msg::ZMessage;
-use hiroz::{Builder, ZBuf};
-use hiroz_msgs::sensor_msgs::{PointCloud2, PointField};
-use hiroz_msgs::std_msgs::Header;
+use hiroz::{Builder, ZBuf, context::ZContextBuilder, msg::ZMessage};
+use hiroz_msgs::{
+    sensor_msgs::{PointCloud2, PointField},
+    std_msgs::Header,
+};
 use zenoh_buffers::buffer::Buffer; // brings `ZBuf::len` into scope
 
 /// Mirror the generic publish path exactly: a function bounded by `T: ZMessage`
@@ -100,6 +100,10 @@ fn pointcloud_estimate_scales_with_payload() {
 /// End-to-end: a 60 KB cloud with a 1 KB threshold must take the SHM path,
 /// not panic on a too-small buffer, and round-trip intact.
 #[test]
+// The 8 MB SHM pool exceeds a CI runner's default RLIMIT_MEMLOCK, so
+// zenoh-shm fails with ENOMEM before any hiroz code runs. Run by the
+// `test-shm` step (memlock=unlimited) via `--include-ignored`.
+#[ignore = "needs RLIMIT_MEMLOCK above the 8 MB SHM pool; run by test-shm"]
 fn pointcloud_roundtrips_via_shm() {
     let ctx = ZContextBuilder::default()
         .with_shm_pool_size(8 * 1024 * 1024)
@@ -126,7 +130,9 @@ fn pointcloud_roundtrips_via_shm() {
 
     // Before the fix, lowering the threshold to admit a large cloud overflowed
     // the SHM buffer here; now it allocates a correct upper bound.
-    publisher.publish(&cloud).expect("publish must not overflow SHM");
+    publisher
+        .publish(&cloud)
+        .expect("publish must not overflow SHM");
 
     let received = subscriber
         .recv_timeout(Duration::from_secs(3))

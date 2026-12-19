@@ -28,7 +28,7 @@ pub async fn run_headless_mode(
 
     // Initial state dump
     if json {
-        let graph = core.graph.lock();
+        let graph = &core.graph;
         let snapshot = graph.snapshot(core.domain_id);
         let event = InitialStateEvent {
             event: "initial_state",
@@ -159,14 +159,14 @@ pub async fn run_headless_mode(
 }
 
 fn print_initial_state(core: &CoreEngine) {
-    let graph = core.graph.lock();
+    let graph = &core.graph;
     let topics = graph.get_topic_names_and_types();
     let services = graph.get_service_names_and_types();
     let nodes = graph.get_node_names();
 
     println!("Discovered Topics:");
     for (topic, type_name) in &topics {
-        println!("  📡 {} ({})", topic, type_name);
+        println!("  topic: {} ({})", topic, type_name);
     }
     if topics.is_empty() {
         println!("  (none)");
@@ -174,7 +174,7 @@ fn print_initial_state(core: &CoreEngine) {
 
     println!("Discovered Services:");
     for (service, type_name) in &services {
-        println!("  🔌 {} ({})", service, type_name);
+        println!("  service: {} ({})", service, type_name);
     }
     if services.is_empty() {
         println!("  (none)");
@@ -182,7 +182,7 @@ fn print_initial_state(core: &CoreEngine) {
 
     println!("Discovered Nodes:");
     for (name, namespace) in &nodes {
-        println!("  🤖 {}/{}", namespace, name);
+        println!("  node: {}/{}", namespace, name);
     }
     if nodes.is_empty() {
         println!("  (none)");
