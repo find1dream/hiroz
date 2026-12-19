@@ -48,7 +48,7 @@ wit-bindgen = "0.46"
 
 ### 2. Copy the WIT schema
 
-Copy `hu-plugin.wit` from `crates/hiroz-union/wit/v0.1/` into your crate's `wit/` directory. The file declares package `hu:plugin@0.1.0` — do not modify it.
+Copy `hu-plugin.wit` from `crates/hiroz-console/wit/v0.1/` into your crate's `wit/` directory. The file declares package `hu:plugin@0.1.0` — do not modify it.
 
 ### 3. Implement the world
 
@@ -144,14 +144,14 @@ Start `hu` and press `5` to open the Plugins panel (TUI plugins), or run `hu my-
 
 ### 6. Run it end-to-end
 
-The shipped template (`crates/hiroz-union/plugins/hu-plugin-template/`) is the crate above. Build it, point `HU_PLUGIN_PATH` at the output, and invoke it by its manifest name (`my-plugin`). Its `on_event` handler stores the `Startup` args and prints `hello from WASM!` on every `Tick` (`tick_ms = 1000`), so a running session emits one line per second until interrupted:
+The shipped template (`crates/hiroz-console/plugins/hu-plugin-template/`) is the crate above. Build it, point `HU_PLUGIN_PATH` at the output, and invoke it by its manifest name (`my-plugin`). Its `on_event` handler stores the `Startup` args and prints `hello from WASM!` on every `Tick` (`tick_ms = 1000`), so a running session emits one line per second until interrupted:
 
 <!-- repro: skip illustrative placeholder plugin my-plugin -->
 ```sh
 # CARGO_TARGET_DIR pins the output dir; a standalone --manifest-path build
 # otherwise writes under the plugin crate's own target/ directory.
 CARGO_TARGET_DIR=target cargo build --target wasm32-wasip2 --release \
-  --manifest-path crates/hiroz-union/plugins/hu-plugin-template/Cargo.toml
+  --manifest-path crates/hiroz-console/plugins/hu-plugin-template/Cargo.toml
 
 export HU_PLUGIN_PATH=target/wasm32-wasip2/release
 hu my-plugin demo-arg
@@ -329,4 +329,4 @@ Plugins can read environment variables from the `hu` process (`HU_CONNECT`, `HU_
 
 ## Reference implementations
 
-See `crates/hiroz-union/plugins/hu-plugin-template/` for the minimal runnable version of the quick-start example above. CI builds it against the `wasm32-wasip2` target and then loads the compiled artifact through the real component-model host — `scripts/ci/hu-tests.sh` builds the plugin artifacts and runs `cargo test`, and it is the `hu_meter` test suite (`test_hu_plugin_template_validate_and_discover` in `crates/hiroz-tests/tests/hu_meter.rs`) that exercises `hu plugin validate` and `hu plugin list` against it. So the template is verified to load against the live WIT world, not merely to compile, and a WIT/ABI regression fails CI. `crates/hiroz-union/plugins/hu-meter/` and `crates/hiroz-union/plugins/hu-monitor/` are full CLI plugins with subcommand dispatch and periodic output.
+See `crates/hiroz-console/plugins/hu-plugin-template/` for the minimal runnable version of the quick-start example above. CI builds it against the `wasm32-wasip2` target and then loads the compiled artifact through the real component-model host — `scripts/ci/hu-tests.sh` builds the plugin artifacts and runs `cargo test`, and it is the `hu_meter` test suite (`test_hu_plugin_template_validate_and_discover` in `crates/hiroz-tests/tests/hu_meter.rs`) that exercises `hu plugin validate` and `hu plugin list` against it. So the template is verified to load against the live WIT world, not merely to compile, and a WIT/ABI regression fails CI. `crates/hiroz-console/plugins/hu-meter/` and `crates/hiroz-console/plugins/hu-monitor/` are full CLI plugins with subcommand dispatch and periodic output.

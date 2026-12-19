@@ -128,12 +128,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # hu (hiroz-union) — distro-agnostic, one binary per platform
+          # hu (hiroz-console) — distro-agnostic, one binary per platform
           # `web-plugins` is deliberate: docs/tools/hu.md documents `hu web`,
           # and a default-feature build accepts the subcommand then refuses it
           # at run time. It implies wasm-plugins, so nothing is lost.
           - bin: hu
-            package: hiroz-union
+            package: hiroz-console
             features: "web-plugins"
             artifact: bin-hu-x86_64-linux
             target: x86_64-unknown-linux-gnu
@@ -142,7 +142,7 @@ jobs:
           # and a default-feature build accepts the subcommand then refuses it
           # at run time. It implies wasm-plugins, so nothing is lost.
           - bin: hu
-            package: hiroz-union
+            package: hiroz-console
             features: "web-plugins"
             artifact: bin-hu-aarch64-linux
             target: aarch64-unknown-linux-gnu
@@ -151,7 +151,7 @@ jobs:
           # and a default-feature build accepts the subcommand then refuses it
           # at run time. It implies wasm-plugins, so nothing is lost.
           - bin: hu
-            package: hiroz-union
+            package: hiroz-console
             features: "web-plugins"
             artifact: bin-hu-aarch64-macos
             target: aarch64-apple-darwin
@@ -298,7 +298,7 @@ jobs:
       # build-binaries matrix.
       - name: Build a host-native hu for plugin validation
         shell: bash
-        run: cargo build --release --bin hu --package hiroz-union
+        run: cargo build --release --bin hiroz-console --package hiroz-console
 
       - name: Build plugins and index
         shell: bash
@@ -773,7 +773,7 @@ jobs:
           unset HU_PLUGIN_PATH || true
           got=$(HOME="$HUHOME" "$HUHOME/.local/bin/hu" --version)
           echo "installed: $got"
-          test "$got" = "hu $CORE" || { echo "FAIL: expected 'hu $CORE', got '$got'"; exit 1; }
+          test "$got" = "hiroz-console $CORE" || { echo "FAIL: expected 'hiroz-console $CORE', got '$got'"; exit 1; }
           out=$(HOME="$HUHOME" "$HUHOME/.local/bin/hu" plugin list)
           echo "$out"
           echo "$out" | grep -q meter   || { echo "FAIL: meter missing"; exit 1; }

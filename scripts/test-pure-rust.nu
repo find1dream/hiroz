@@ -64,24 +64,24 @@ def check-bundled-msgs [] {
 }
 
 def check-hu [] {
-    log-step "Check hiroz-union"
+    log-step "Check hiroz-console"
     # `--features web-plugins` and `--all-targets` are both load-bearing.
     # Without the feature, CI never compiles modes/web.rs at all — which is how
     # `hu web` shipped with an axum 0.7 route string that panics at startup
     # under axum 0.8. Without --all-targets, the crate's tests are not built.
-    run-cmd "cargo check -p hiroz-union --features web-plugins --all-targets"
-    run-cmd "cargo clippy -p hiroz-union --features web-plugins --all-targets -- -D warnings"
-    log-step "Test hiroz-union"
-    # `--bins`, not `--lib`: hiroz-union is a binary-only crate, so `--lib`
+    run-cmd "cargo check -p hiroz-console --features web-plugins --all-targets"
+    run-cmd "cargo clippy -p hiroz-console --features web-plugins --all-targets -- -D warnings"
+    log-step "Test hiroz-console"
+    # `--bins`, not `--lib`: hiroz-console is a binary-only crate, so `--lib`
     # fails with "no library targets found" and every #[cfg(test)] module in it
     # silently goes unrun.
-    run-cmd "cargo test -p hiroz-union --features web-plugins --bins"
+    run-cmd "cargo test -p hiroz-console --features web-plugins --bins"
     log-step "Build WASM plugins (wasm32-wasip2)"
     # Needs the wasm32-wasip2 sysroot: CI uses `.#pureRust-ci`; locally enter
     # `.#pureRust-wasm` (the default `.#pureRust` shell omits it to stay lean).
-    run-cmd "cargo build --manifest-path crates/hiroz-union/plugins/Cargo.toml --target wasm32-wasip2 --workspace"
+    run-cmd "cargo build --manifest-path crates/hiroz-console/plugins/Cargo.toml --target wasm32-wasip2 --workspace"
     # Standalone build to mirror a third-party plugin author's setup.
-    run-cmd "cargo build --manifest-path crates/hiroz-union/plugins/hu-plugin-template/Cargo.toml --target wasm32-wasip2"
+    run-cmd "cargo build --manifest-path crates/hiroz-console/plugins/hu-plugin-template/Cargo.toml --target wasm32-wasip2"
 }
 
 def clippy-hiroz-py [] {

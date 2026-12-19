@@ -1,13 +1,13 @@
 [package]
-name = "hiroz-union"
+name = "hiroz-console"
 version.workspace = true
 edition = "2024"
-description = "hu — plugin platform and TUI for the hiroz ROS 2 ecosystem"
+description = "hiroz-console — TUI, CLI and WASM plugin platform for the hiroz ROS 2 ecosystem"
 homepage = "https://github.com/ZettaScaleLabs/hiroz"
 publish = false
 
 [[bin]]
-name = "hu"
+name = "hiroz-console"
 path = "src/main.rs"
 
 [dependencies]

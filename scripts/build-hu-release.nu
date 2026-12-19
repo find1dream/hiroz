@@ -16,7 +16,7 @@
 # them, because they are not built into the binary. `install-hu.sh` ships
 # because the release notes tell users to curl it from the release.
 
-const PLUGIN_DIR = "crates/hiroz-union/plugins"
+const PLUGIN_DIR = "crates/hiroz-console/plugins"
 const WIT_WORLD = "hu:plugin@0.1.0"
 const INSTALLER = "scripts/install-hu.sh"
 
@@ -28,7 +28,7 @@ const PLUGINS = [
     ["monitor" "hu-monitor" "hu_monitor" "hu-cli-plugin" "Live graph events, graph snapshots, /rosout tailing and logger levels"]
 ]
 
-# `hiroz-union` inherits the workspace version (`version.workspace = true`), so
+# `hiroz-console` inherits the workspace version (`version.workspace = true`), so
 # read the workspace, not the crate. Reading the crate file used to work because
 # it carried a literal version -- which meant `hu` could silently drift from the
 # rest of the workspace, and a `v0.2.0` tag against a `0.1.0` crate failed the
@@ -79,7 +79,7 @@ def main [
     # afterwards — a workaround, not a test.
     let core = ($version | split row "-" | first)
     if $version != "" and $core != $ver {
-        print $"FAIL: requested version ($version) has core ($core), but the hiroz-union crate is ($ver)"
+        print $"FAIL: requested version ($version) has core ($core), but the hiroz-console crate is ($ver)"
         exit 1
     }
     if $version != "" and $core != $version {
@@ -140,11 +140,11 @@ def build-binary [ver: string, target: string, out: string, binary_from: string]
         # documented command.
         let target_args = (if $target == "" { [] } else { ["--target" $target] })
         print $"building hu \(--features web-plugins\) ($target)"
-        (^cargo build --release -p hiroz-union --bin hu --features web-plugins ...$target_args)
+        (^cargo build --release -p hiroz-console --bin hiroz-console --features web-plugins ...$target_args)
 
         let root = (target-root)
         let bin_dir = (if $target == "" { $"($root)/release" } else { $"($root)/($target)/release" })
-        $"($bin_dir)/hu"
+        $"($bin_dir)/hiroz-console"
     }
 
     if not ($bin | path exists) {
@@ -203,7 +203,7 @@ def build-plugins [ver: string, out: string, validate: bool] {
         # host-native `hu` — on a cross leg the freshly built binary cannot run
         # here, which is what --no-validate is for.
         if $validate {
-            let hu = $"(target-root)/release/hu"
+            let hu = $"(target-root)/release/hiroz-console"
             if ($hu | path exists) {
                 let r = (do { ^$hu plugin validate $src } | complete)
                 if $r.exit_code != 0 {

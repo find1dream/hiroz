@@ -113,7 +113,7 @@ They protect against a corrupted or accidentally substituted download. They are 
 To run plugins you are building from source, point `$HU_PLUGIN_PATH` at the build output instead of installing:
 
 ```bash
-export HU_PLUGIN_PATH=$PWD/crates/hiroz-union/plugins/target/wasm32-wasip2/release
+export HU_PLUGIN_PATH=$PWD/crates/hiroz-console/plugins/target/wasm32-wasip2/release
 ```
 
 `$HU_PLUGIN_PATH` is searched before `~/.local/share/hu/plugins/`, so a development build shadows an installed one of the same name. `hu plugin list` shows the path each plugin was loaded from, plus a `SOURCE` column — `unmanaged` means it was not installed by `hu plugin install`.

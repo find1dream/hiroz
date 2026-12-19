@@ -15,7 +15,7 @@
 use lib/common.nu *
 
 const REPO = "ZettaScaleLabs/hiroz"
-# The smoke tag must carry the CORE version the `hiroz-union` crate is at.
+# The smoke tag must carry the CORE version the `hiroz-console` crate is at.
 # `build-hu-release.nu` cross-checks the tag against that crate and fails the
 # build on a mismatch, so the old hard-coded `v0.0.0-smoke-test` now kills four
 # jobs at their first packaging step -- it removed the only documented rehearsal

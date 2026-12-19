@@ -39,7 +39,7 @@ env:
   # Rust toolchain that builds the hu WASM plugins. The wasm32-wasip2 std of a
   # newer rustc imports a newer WASI than the wasmtime inside hu provides, and
   # hu then cannot load the plugin. Raise this only together with the wasmtime
-  # version in crates/hiroz-union/Cargo.toml. release.yml carries the same pin.
+  # version in crates/hiroz-console/Cargo.toml. release.yml carries the same pin.
   WASM_PLUGIN_TOOLCHAIN: 1.91.0
 
 jobs:
@@ -470,7 +470,7 @@ jobs:
           nu scripts/test-pure-rust.nu check-bundled-msgs
         shell: bash
 
-      - name: Check hu (hiroz-union)
+      - name: Check hu (hiroz-console)
         run: |
           if [ "$RUNNER_OS" == "Linux" ]; then
             source /tmp/nix-dev-env.sh
@@ -499,7 +499,7 @@ jobs:
           tar -xzf mac-dist/hu-*-aarch64-apple-darwin.tar.gz -C "$HUHOME/.local/bin" hu
           got=$(HOME="$HUHOME" "$HUHOME/.local/bin/hu" --version)
           echo "macOS build reports: $got"
-          case "$got" in "hu "*) ;; *) echo "FAIL: no version from the macOS binary"; exit 1 ;; esac
+          case "$got" in "hiroz-console "*) ;; *) echo "FAIL: no version from the macOS binary"; exit 1 ;; esac
         shell: bash
 
       - name: Check all examples
@@ -598,9 +598,9 @@ jobs:
         run: |
           set -e
           TGT=aarch64-unknown-linux-gnu
-          cargo zigbuild --release --bin hu -p hiroz-union \
+          cargo zigbuild --release --bin hiroz-console -p hiroz-console \
             --features web-plugins --no-default-features --target "$TGT"
-          BIN="target/$TGT/release/hu"
+          BIN="target/$TGT/release/hiroz-console"
           # A cross build that silently emitted x86_64 would otherwise look
           # exactly like success.
           file "$BIN"

@@ -28,7 +28,7 @@ use hiroz_msgs::{
 
 /// Run `hu monitor <args>` with a specific router endpoint, capturing all output.
 fn run_hu_monitor(router: &str, args: &[&str]) -> std::process::Output {
-    Command::new("hu")
+    Command::new("hiroz-console")
         .arg("--connect")
         .arg(router)
         .arg("monitor")
@@ -260,7 +260,7 @@ fn test_monitor_log_level_reports_missing_service() {
 fn test_monitor_watch_fires_on_node_and_service() {
     let router = TestRouter::new();
 
-    let mut watch_child = Command::new("hu")
+    let mut watch_child = Command::new("hiroz-console")
         .arg("--connect")
         .arg(router.endpoint())
         .arg("monitor")
@@ -449,7 +449,7 @@ fn test_monitor_log_default_streams_unbounded() {
     });
 
     // No --count → count=0 → stream forever; run for a few seconds then kill.
-    let mut child = Command::new("hu")
+    let mut child = Command::new("hiroz-console")
         .arg("--connect")
         .arg(router.endpoint())
         .arg("monitor")
@@ -496,7 +496,7 @@ fn test_monitor_env_var_router_config() {
     thread::sleep(Duration::from_millis(1000));
 
     // No --connect / --domain flags — configure entirely via the environment.
-    let out = Command::new("hu")
+    let out = Command::new("hiroz-console")
         .env("HU_CONNECT", router.endpoint())
         .env("HU_DOMAIN", "0")
         .args(["monitor", "graph", "--json", "--once"])

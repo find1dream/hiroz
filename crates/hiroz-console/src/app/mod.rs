@@ -209,7 +209,12 @@ impl App {
     }
 
     fn load_config() -> Config {
-        let config_paths = ["hu.json", ".hu.json"];
+        let config_paths = [
+            "hiroz-console.json",
+            ".hiroz-console.json",
+            "hu.json",
+            ".hu.json",
+        ];
 
         for path in &config_paths {
             if let Ok(content) = fs::read_to_string(path)

@@ -612,7 +612,7 @@
         packages =
           let
             huCommonArgs = {
-              pname = "hu";
+              pname = "hiroz-console";
               version = "0.1.0";
               # Use cleanSource, not craneLib.cleanCargoSource: the latter
               # strips hiroz-tests to zero source files ("no targets specified")
@@ -623,7 +623,7 @@
                 pkgs.pkg-config
                 pkgs.protobuf
               ];
-              cargoExtraArgs = "-p hiroz-union --bin hu";
+              cargoExtraArgs = "-p hiroz-console --bin hiroz-console";
               doCheck = false;
               RUSTFLAGS = "";
             };

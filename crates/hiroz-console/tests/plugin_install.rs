@@ -1,7 +1,7 @@
 //! `hu plugin install` over the network: URL and registry sources.
 //!
-//! These drive the **real binary** via `CARGO_BIN_EXE_hu` rather than calling
-//! the functions directly. That is not a stylistic choice: `hiroz-union` is a
+//! These drive the **real binary** via `CARGO_BIN_EXE_hiroz-console` rather than calling
+//! the functions directly. That is not a stylistic choice: `hiroz-console` is a
 //! binary-only crate with no lib target, so an integration test cannot `use`
 //! it. Driving the CLI also covers argument parsing and exit status, which is
 //! what a user and a script actually depend on.
@@ -11,7 +11,7 @@
 //! guard that looks correct forever and is never proven to fire.
 //!
 //! The success paths are here too. They were absent for a reason that was real
-//! but did not apply. `hiroz-union` cannot build a plugin, because the plugins
+//! but did not apply. `hiroz-console` cannot build a plugin, because the plugins
 //! are a separate, `exclude`d, `wasm32-wasip2` workspace. These tests do not
 //! need one. `validate_plugin_static` compiles the file as a component and does
 //! not instantiate it, so the 8-byte empty component below is enough to drive
@@ -139,7 +139,7 @@ fn managed_dir(home: &std::path::Path) -> PathBuf {
 
 /// Run `hu plugin <args>` against an existing HOME, without wiping it.
 fn hu(home: &std::path::Path, args: &[&str]) -> Outcome {
-    let out = Command::new(env!("CARGO_BIN_EXE_hu"))
+    let out = Command::new(env!("CARGO_BIN_EXE_hiroz-console"))
         .arg("plugin")
         .args(args)
         .env("HOME", home)
@@ -166,7 +166,7 @@ fn install(args: &[&str]) -> Outcome {
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(&home).unwrap();
 
-    let out = Command::new(env!("CARGO_BIN_EXE_hu"))
+    let out = Command::new(env!("CARGO_BIN_EXE_hiroz-console"))
         .arg("plugin")
         .arg("install")
         .args(args)
@@ -341,7 +341,7 @@ fn uninstall(name: &str, plugin_path: Option<&std::path::Path>) -> Outcome {
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(&home).unwrap();
 
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_hu"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_hiroz-console"));
     cmd.arg("plugin")
         .arg("uninstall")
         .arg(name)

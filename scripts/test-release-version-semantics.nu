@@ -4,7 +4,7 @@
 #
 #   release identity   tag/release/download path   0.2.0-rc1
 #   asset core         artifact file names         0.2.0
-#   binary version     `hu --version`               hu 0.2.0
+#   binary version     `hiroz-console --version`    hiroz-console 0.2.0
 #
 # This test needs no runner, network, or build.
 
@@ -150,11 +150,11 @@ def main [] {
     print "== version semantics per tag =="
     let cases = [
         [tag prefix wanted_id wanted_core wanted_version wanted_prerelease];
-        [v0.2.0 v 0.2.0 0.2.0 "hu 0.2.0" false]
-        [v0.2.0-rc1 v 0.2.0-rc1 0.2.0 "hu 0.2.0" true]
-        [v0.2.0-beta2 v 0.2.0-beta2 0.2.0 "hu 0.2.0" true]
-        [hu-v0.1.0 hu-v 0.1.0 0.1.0 "hu 0.1.0" false]
-        [hu-v0.1.0-rc1 hu-v 0.1.0-rc1 0.1.0 "hu 0.1.0" true]
+        [v0.2.0 v 0.2.0 0.2.0 "hiroz-console 0.2.0" false]
+        [v0.2.0-rc1 v 0.2.0-rc1 0.2.0 "hiroz-console 0.2.0" true]
+        [v0.2.0-beta2 v 0.2.0-beta2 0.2.0 "hiroz-console 0.2.0" true]
+        [hu-v0.1.0 hu-v 0.1.0 0.1.0 "hiroz-console 0.1.0" false]
+        [hu-v0.1.0-rc1 hu-v 0.1.0-rc1 0.1.0 "hiroz-console 0.1.0" true]
     ]
     mut rows_ok = true
     for case in $cases {
@@ -164,7 +164,7 @@ def main [] {
         print $"($case.tag) -> id=($identity) core=($core) pre=($prerelease)"
         if ($identity != $case.wanted_id
             or $core != $case.wanted_core
-            or $"hu ($core)" != $case.wanted_version
+            or $"hiroz-console ($core)" != $case.wanted_version
             or $prerelease != $case.wanted_prerelease) {
             $rows_ok = false
         }
@@ -179,7 +179,7 @@ def main [] {
     check "a normal tag: identity equals core" $final_id $final_core
     if $rc_id == $rc_core { bad "a pre-release tag: identity must not equal core" } else { ok $"a pre-release tag: identity (($rc_id)) differs from core (($rc_core))" }
     check "both tags name the same assets" $final_core $rc_core
-    check "both tags produce the same binary version" $"hu ($final_core)" $"hu ($rc_core)"
+    check "both tags produce the same binary version" $"hiroz-console ($final_core)" $"hiroz-console ($rc_core)"
 
     print "\n== the asset set an rc tag actually produces =="
     for asset in [
@@ -197,12 +197,12 @@ def main [] {
     must-contain $workflow 'plugin verify loop checks hu_meter-$HU_CORE' 'hu_meter-$HU_CORE.wasm'
     must-not-match $workflow "plugin verify loop never checks a HU_VERSION-named asset" 'hu_[a-z]*-\$HU_VERSION'
     must-not-contain $workflow "plugins tarball/index never checked under HU_VERSION" 'hu-plugins-$HU_VERSION'
-    must-contain $workflow "release-install asserts the CORE version" 'test "$got" = "hu $CORE"'
-    must-not-contain $workflow "release-install does not assert the tag version" 'test "$got" = "hu $VER"'
+    must-contain $workflow "release-install asserts the CORE version" 'test "$got" = "hiroz-console $CORE"'
+    must-not-contain $workflow "release-install does not assert the tag version" 'test "$got" = "hiroz-console $VER"'
     must-contain $workflow "binary packaging arms the tag-vs-crate guard" '--version "$HU_VERSION"'
     must-contain $workflow "plugin build arms the tag-vs-crate guard" 'plugins-only --version "$HU_VERSION"'
     must-not-contain $workflow "plugin build no longer skips component validation" "--no-validate"
-    must-contain $workflow "a host-native hu is built so validation can run" "cargo build --release --bin hu --package hiroz-union"
+    must-contain $workflow "a host-native hu is built so validation can run" "cargo build --release --bin hiroz-console --package hiroz-console"
     must-contain $workflow "the release step sets prerelease from the tag shape" "prerelease: "
     must-contain $workflow "publish-crates is guarded against pre-release tags" "if: ${{ !contains(github.ref_name, '-') }}"
     must-contain $workflow "prerelease is derived from the semver hyphen, not an rc/alpha/beta list" "prerelease: ${{ contains(github.ref_name, '-') }}"

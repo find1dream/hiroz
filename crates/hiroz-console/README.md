@@ -4,7 +4,7 @@ Documentation source: docs/ - Published: https://zettascalelabs.github.io/hiroz/
 Keep this file minimal. Point readers to the book.
 -->
 
-# hiroz-union
+# hiroz-console
 
 Plugin platform and TUI (`hu`) for the hiroz ROS 2 ecosystem.
 

@@ -41,7 +41,7 @@ fn run_hu_meter(router: &str, args: &[&str]) -> Output {
 /// (`HIROZ_MSG_PATH`) so a test is self-contained regardless of how it was
 /// launched.
 fn run_hu_meter_env(router: &str, args: &[&str], envs: &[(&str, &str)]) -> Output {
-    let mut cmd = Command::new("hu");
+    let mut cmd = Command::new("hiroz-console");
     cmd.arg("--connect")
         .arg(router)
         .arg("meter")
@@ -1731,7 +1731,7 @@ fn test_hu_meter_bw_json_typed_fields() {
 #[test]
 #[serial_test::serial]
 fn test_hu_plugin_list_discovers_meter() {
-    let out = Command::new("hu")
+    let out = Command::new("hiroz-console")
         .args(["plugin", "list"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1755,7 +1755,7 @@ fn test_hu_plugin_list_discovers_meter() {
 #[test]
 #[serial_test::serial]
 fn test_hu_plugin_list_json() {
-    let out = Command::new("hu")
+    let out = Command::new("hiroz-console")
         .args(["plugin", "list", "--json"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1925,7 +1925,7 @@ fn plugin_wasm_path(stem: &str) -> std::path::PathBuf {
 }
 
 fn run_hu_plugin(args: &[&str]) -> Output {
-    Command::new("hu")
+    Command::new("hiroz-console")
         .arg("plugin")
         .args(args)
         .stdout(Stdio::piped())

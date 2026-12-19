@@ -78,7 +78,7 @@ mod inner {
         // binding on a wider address.
         let host = std::env::var("HU_WEB_BIND").unwrap_or_else(|_| "127.0.0.1".to_string());
         let listener = TcpListener::bind((host.as_str(), port)).await?;
-        tracing::info!("hu web server listening on http://{host}:{port}");
+        tracing::info!("hiroz-console web server listening on http://{host}:{port}");
         axum::serve(listener, app).await?;
         Ok(())
     }

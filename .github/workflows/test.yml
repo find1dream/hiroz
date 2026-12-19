@@ -271,7 +271,7 @@ jobs:
             # dynamic_subscriber tests are all #[ignore]'d in CI (ros2 topic
             # pub isn't graph-visible under CI's rmw_zenoh_cpp — see
             # headless_test.rs). --no-tests=warn keeps that from failing the job.
-            cargo nextest run -p hiroz-union --profile interop \
+            cargo nextest run -p hiroz-console --profile interop \
               --features ros-interop \
               -E 'test(dynamic_subscriber)' \
               --no-tests=warn

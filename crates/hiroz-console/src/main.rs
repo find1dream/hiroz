@@ -38,9 +38,9 @@ impl From<Backend> for core::engine::Backend {
 
 #[derive(Parser)]
 #[command(
-    name = "hu",
+    name = "hiroz-console",
     // Releases ship versioned artifacts and the install docs tell users to run
-    // `hu --version` to check what they got, so the binary has to answer.
+    // `hiroz-console --version` to check what they got, so the binary has to answer.
     version,
     about = "Plugin platform and TUI for the hiroz ROS 2 ecosystem",
     disable_help_subcommand = true
@@ -79,7 +79,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Launch the interactive TUI (this is also what bare `hu` does)
+    /// Launch the interactive TUI (this is also what bare `hiroz-console` does)
     Tui,
     /// Serve the web plugin UI over HTTP
     Web {
@@ -106,7 +106,7 @@ enum Commands {
         #[arg(short, long, value_name = "PATH")]
         config: Option<String>,
     },
-    /// Dispatch to a named WASM plugin (e.g. `hu meter hz /topic`)
+    /// Dispatch to a named WASM plugin (e.g. `hiroz-console meter hz /topic`)
     #[command(external_subcommand)]
     External(Vec<String>),
 }
@@ -131,7 +131,7 @@ enum PluginAction {
     },
     /// Remove an installed plugin
     Uninstall {
-        /// Plugin name as shown by `hu plugin list` (e.g. `meter`)
+        /// Plugin name as shown by `hiroz-console plugin list` (e.g. `meter`)
         name: String,
     },
 }
@@ -204,7 +204,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Some(Commands::External(args)) => run_cli_frontend(args, core, &router).await?,
         // Plugin/Router are handled and returned above.
         Some(Commands::Plugin { .. }) | Some(Commands::Router { .. }) => unreachable!(),
-        // Default: bare `hu`, plus the deprecated `--export` flag.
+        // Default: bare `hiroz-console`, plus the deprecated `--export` flag.
         None => {
             if let Some(path) = cli.export {
                 frontend::launch(frontend::Export { path }, core, &router).await?
@@ -217,7 +217,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     std::process::exit(code as i32)
 }
 
-/// Dispatch an unknown `hu <name> …` subcommand to the CLI frontend (a WASM
+/// Dispatch an unknown `hiroz-console <name> …` subcommand to the CLI frontend (a WASM
 /// cli-plugin). Handles the `meter param load` file-read glue that plugins
 /// can't do inside the sandbox.
 #[cfg(feature = "wasm-plugins")]
@@ -320,8 +320,8 @@ async fn run_router(
 
     let session = zenoh::open(zenoh_config).await?;
 
-    tracing::info!(zid = %session.zid(), listen = %listen_info, "hu router started");
-    println!("hu router (rmw_zenoh_cpp compatible) listening on {listen_info}");
+    tracing::info!(zid = %session.zid(), listen = %listen_info, "hiroz-console router started");
+    println!("hiroz-console router (rmw_zenoh_cpp compatible) listening on {listen_info}");
     println!("ZID: {}", session.zid());
     println!("Press Ctrl-C to stop");
 
@@ -382,7 +382,7 @@ fn run_plugin_list(json: bool) -> Result<(), Box<dyn std::error::Error + Send + 
         } else {
             if plugins.is_empty() {
                 println!("No WASM plugins found in $HU_PLUGIN_PATH or ~/.local/share/hu/plugins/.");
-                println!("Install one with:  hu plugin install <file|url|name>");
+                println!("Install one with:  hiroz-console plugin install <file|url|name>");
                 return Ok(());
             }
             println!("{:<16} {:<10} {:<10} PATH", "PLUGIN", "VERSION", "SOURCE");
@@ -435,7 +435,7 @@ fn run_plugin_install(
                     );
                 } else {
                     println!("installed {}", path.display());
-                    println!("verify with: hu plugin list");
+                    println!("verify with: hiroz-console plugin list");
                 }
                 Ok(())
             }

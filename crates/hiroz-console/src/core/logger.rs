@@ -8,16 +8,16 @@ const TUI_LOG_FILE: &str = "hiroz-console.log";
 
 /// Default filter directives when `RUST_LOG` is unset.
 ///
-/// `hu` must be listed explicitly: the binary target is named `hu`
-/// (`[[bin]] name = "hu"`), so every `tracing::` call in this crate emits under
-/// the `hu` target. A filter naming only `hiroz` and `zenoh` drops all of them,
+/// `hiroz_console` must be listed explicitly: the binary target is named
+/// `hiroz-console` (`[[bin]] name = "hiroz-console"`), so every `tracing::` call
+/// in this crate emits under the `hiroz_console` target. A filter naming only `hiroz` and `zenoh` drops all of them,
 /// which is why the host's schema-discovery and decode warnings were emitted and
 /// then discarded before reaching a terminal.
 pub(crate) fn default_filter(debug: bool) -> &'static str {
     if debug {
-        "hu=debug,hiroz=debug,zenoh=debug"
+        "hiroz_console=debug,hiroz=debug,zenoh=debug"
     } else {
-        "hu=info,hiroz=info,zenoh=warn"
+        "hiroz_console=info,hiroz=info,zenoh=warn"
     }
 }
 
@@ -73,15 +73,15 @@ mod tests {
     use super::default_filter;
     use tracing_subscriber::EnvFilter;
 
-    // The whole of the `hu` target fix is one string literal, and it is exactly
+    // The whole of the `hiroz_console` target fix is one string literal, and it is exactly
     // the kind of line a later edit drops without noticing.
     #[test]
     fn defaults_name_the_hu_target_and_parse() {
         for debug in [false, true] {
             let directives = default_filter(debug);
             assert!(
-                directives.contains("hu="),
-                "default filter for debug={debug} does not name the `hu` target: {directives}"
+                directives.contains("hiroz_console="),
+                "default filter for debug={debug} does not name the `hiroz_console` target: {directives}"
             );
             EnvFilter::try_new(directives)
                 .unwrap_or_else(|e| panic!("default filter {directives:?} does not parse: {e}"));

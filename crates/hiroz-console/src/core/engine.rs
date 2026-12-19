@@ -114,7 +114,7 @@ impl CoreEngine {
 
         // Create ROS node with type description service for dynamic subscriptions
         let node = context
-            .create_node("hu")
+            .create_node("hiroz_console")
             .with_type_description_service()
             .build()?;
         let node = Arc::new(node);
@@ -336,7 +336,7 @@ impl CoreEngine {
 pub fn router_connect_hint(router_addr: &str) -> String {
     format!(
         "could not connect to a Zenoh router at {router_addr}.\n\
-         Start one with `hu router` (in another terminal), or point hu at an \
+         Start one with `hiroz-console router` (in another terminal), or point hiroz-console at an \
          existing router with `--connect <endpoint>` / HU_CONNECT."
     )
 }
