@@ -1,0 +1,56 @@
+[package]
+name = "hiroz-union"
+version.workspace = true
+edition = "2024"
+description = "hu — plugin platform and TUI for the hiroz ROS 2 ecosystem"
+homepage = "https://github.com/ZettaScaleLabs/hiroz"
+publish = false
+
+[[bin]]
+name = "hu"
+path = "src/main.rs"
+
+[dependencies]
+hiroz = { path = "../hiroz", features = ["dynamic-schema-loader"] }
+hiroz-msgs = { path = "../hiroz-msgs" }
+hiroz-protocol = { path = "../hiroz-protocol" }
+clap = { workspace = true }
+crossterm = "0.29"
+flume = { workspace = true }
+parking_lot = { workspace = true }
+ratatui = "0.29"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = "1.0"
+serde_yaml = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+tracing = { workspace = true }
+tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
+zenoh = { workspace = true }
+chrono = { version = "0.4", features = ["serde"] }
+sha2 = "0.10"
+anyhow = { workspace = true }
+wasmtime = { version = "38", features = [
+  "component-model",
+  "cache",
+], optional = true }
+wasmtime-wasi = { version = "38", optional = true }
+axum = { version = "0.8", optional = true }
+dirs = "5"
+
+[dev-dependencies]
+once_cell = { workspace = true }
+nix = { version = "0.29", features = ["signal"] }
+serial_test = "3.0"
+
+[features]
+default = ["wasm-plugins"]
+wasm-plugins = ["dep:wasmtime", "dep:wasmtime-wasi"]
+web-plugins = ["wasm-plugins", "dep:axum"]
+ros-interop = []
+# No `humble` feature. It existed here as `humble = []` -- empty, forwarding
+# nothing to hiroz, referenced by no code and no build. `--features humble`
+# therefore selected hiroz's default jazzy while reading as a distro switch.
+# Selecting Humble needs `default-features = false` on the hiroz dependency,
+# which changes this crate's build graph; do that deliberately, not by
+# reviving a no-op flag.

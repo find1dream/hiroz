@@ -57,26 +57,102 @@ jobs:
     container:
       image: ${{ matrix.image }}
     steps:
+      # Must stay first: the apt steps run `scripts/ci/apt-retry.sh`, and the
+      # cache key hashes this file, yielding a constant on an empty workspace.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+
+      - name: Compute weekly cache key
+        id: cache-week
+        run: echo "week=$(date -u +%Y-W%V)" >> "$GITHUB_OUTPUT"
+
       - name: Cache apt packages
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4
         with:
           path: /var/cache/apt/archives
           key: apt-${{ matrix.distro }}-v3-${{ hashFiles('.github/workflows/test.yml') }}
 
+      # Cache the package index, not just the .debs. A weekly key stops it
+      # going stale; a miss re-fetches. The rate that justified it does not
+      # reproduce -- see hiroz#308.
+      - name: Cache apt package lists
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4
+        with:
+          path: /var/lib/apt/lists
+          key: apt-lists-${{ matrix.distro }}-${{ steps.cache-week.outputs.week }}
+          restore-keys: |
+            apt-lists-${{ matrix.distro }}-
+
+      # GitHub runners are on Azure, and the ROS base images point at the
+      # generic archive/security.ubuntu.com endpoints. Repoint to Azure's
+      # same-datacenter mirror. Handles both the legacy one-line sources.list
+      # and the newer deb822 *.sources format.
+      #
+      # This mirror is also the one that fails. It still wins: it beat
+      # archive.ubuntu.com in all 12 pairs on four runners, by 2x to 13x.
+      # apt-retry.sh covers the windows when it is down. See hiroz#308.
+      - name: Point apt at the Azure Ubuntu mirror
+        run: |
+          if [ -f /etc/apt/sources.list ]; then
+            sed -i \
+              -e 's|http://archive\.ubuntu\.com/ubuntu|http://azure.archive.ubuntu.com/ubuntu|g' \
+              -e 's|http://security\.ubuntu\.com/ubuntu|http://azure.archive.ubuntu.com/ubuntu|g' \
+              /etc/apt/sources.list
+          fi
+          # Guard with `ls`: with nullglob off, a non-matching glob expands to
+          # the literal pattern, so don't rely on the match itself.
+          if ls /etc/apt/sources.list.d/*.sources > /dev/null 2>&1; then
+            sed -i \
+              -e 's|http://archive\.ubuntu\.com/ubuntu|http://azure.archive.ubuntu.com/ubuntu|g' \
+              -e 's|http://security\.ubuntu\.com/ubuntu|http://azure.archive.ubuntu.com/ubuntu|g' \
+              /etc/apt/sources.list.d/*.sources
+          fi
+
+          # Every apt call below goes through `scripts/ci/apt-retry.sh`. This
+          # drop-in belongs here rather than in the wrapper: it is apt config,
+          # so it covers every apt call in the job, including any added later.
+          printf 'Acquire::Retries "3";\n' > /etc/apt/apt.conf.d/99-retries
+
       - name: Install system dependencies
-        run: apt-get update && apt-get install -y nodejs
+        run: |
+          # Install jq here so taiki-e/install-action's cargo-nextest step
+          # below doesn't trigger a second, redundant apt-get update for it.
+          scripts/ci/apt-retry.sh apt-get update
+          scripts/ci/apt-retry.sh apt-get install -y nodejs jq
 
       - name: Install Nushell
         run: |
-          NU_VERSION=0.102.0
+          NU_VERSION=0.116.1
           ARCH=$(uname -m | sed 's/x86_64/x86_64/;s/aarch64/aarch64/')
           NU_TARBALL="nu-${NU_VERSION}-${ARCH}-unknown-linux-gnu"
-          curl -fsSL "https://github.com/nushell/nushell/releases/download/${NU_VERSION}/${NU_TARBALL}.tar.gz" \
-            | tar -xz -C /usr/local/bin --strip-components=1 "${NU_TARBALL}/nu"
+          # Download to a file. Do not pipe into tar.
+          #
+          # A piped curl reports a network failure as `gzip: stdin: unexpected
+          # end of file`. The step then takes its exit code from tar. A dropped
+          # connection therefore reads as a corrupt archive.
+          #
+          # A jazzy leg showed this. `curl: (56) Connection died` produced
+          # `tar: Error is not recoverable` and exit 2.
+          #
+          # `--retry` alone does not cover a connection reset mid-transfer.
+          # `--retry-all-errors` does.
+          curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors \
+            -o nu.tar.gz \
+            "https://github.com/nushell/nushell/releases/download/${NU_VERSION}/${NU_TARBALL}.tar.gz"
+          tar -xzf nu.tar.gz -C /usr/local/bin --strip-components=1 "${NU_TARBALL}/nu"
+          rm -f nu.tar.gz
 
       - name: Install ROS dependencies
         run: |
-          apt-get install -y \
+          # Name `ros-<distro>-rclcpp` explicitly. apt then upgrades the copy
+          # baked into the image. Every other package here comes from the
+          # repository. If the image is stale, the two disagree on ABI. The
+          # mismatch then corrupts memory instead of failing to link.
+          #
+          # #303 carries the diagnosis: the version pair, the valgrind trace and
+          # the hypotheses it ruled out. Keep them there. A version number in a
+          # comment goes stale, and a stale comment is worse than none.
+          scripts/ci/apt-retry.sh apt-get install -y \
+            ros-${{ matrix.distro }}-rclcpp \
             ros-${{ matrix.distro }}-example-interfaces \
             ros-${{ matrix.distro }}-rmw-zenoh-cpp \
             ros-${{ matrix.distro }}-demo-nodes-cpp \
@@ -85,6 +161,65 @@ jobs:
             ros-${{ matrix.distro }}-sensor-msgs \
             ros-${{ matrix.distro }}-nav-msgs \
             protobuf-compiler
+
+          # #303's fix named one drifted package: rclcpp. The drift then moved
+          # to a different one. example_interfaces (rebuilt for a new field
+          # on service_msgs/ServiceEventInfo) failed the same way against the
+          # image's stale service_msgs. Naming service_msgs alone only moved
+          # the failure one level further down the same interfaces: first to
+          # builtin_interfaces, then to unique_identifier_msgs.
+          #
+          # Naming interface packages one at a time chases a moving target.
+          # Upgrade every already-installed package instead, so every
+          # transitively pulled interface package matches the repository, not
+          # only the one that happens to have failed most recently.
+          #
+          # Confirmed in a stock container with no hiroz process:
+          # `add_two_ints_client` aborts with a symbol-lookup error before
+          # this step, and prints `Result of add_two_ints: 5` after it.
+          scripts/ci/apt-retry.sh apt-get upgrade -y
+
+      # An interop run tests hiroz against a specific set of ROS binaries.
+      # Nothing recorded which ones.
+      #
+      # When the lyrical leg started to fail, the logs could not answer the
+      # first question: what changed? A re-run replaces the job's log. The
+      # inputs of the last good run had therefore already gone. See #303.
+      #
+      # Recording them costs a second. It makes any two runs comparable. It
+      # also ruled out three hypotheses in #303.
+      - name: Record what this run tests against
+        run: |
+          echo "::group::Environment under test"
+          echo "distro: ${{ matrix.distro }}"
+          echo "image:  ${{ matrix.image }}   (floating tag — see versions below)"
+          grep -E '^(NAME|VERSION)=' /etc/os-release || true
+          # The core libraries come first. They are the point.
+          #
+          # apt installs the four application packages below from the
+          # repository on every run. Those packages therefore always read as
+          # current. Only the core libraries carry the image-versus-repository
+          # skew that caused #303.
+          #
+          # A list of the application packages alone would report "nothing
+          # changed" for the exact failure this step must explain.
+          echo "--- ROS core libraries (where image/repo skew shows up) ---"
+          dpkg-query -W -f='${Package} ${Version}\n' \
+            "ros-${{ matrix.distro }}-rclcpp" \
+            "ros-${{ matrix.distro }}-rcl" \
+            "ros-${{ matrix.distro }}-rmw" \
+            "ros-${{ matrix.distro }}-rcutils" \
+            "ros-${{ matrix.distro }}-rcpputils" \
+            "ros-${{ matrix.distro }}-rosidl-runtime-c" 2>&1 || true
+          echo "--- ROS packages under test ---"
+          dpkg-query -W -f='${Package} ${Version}\n' \
+            "ros-${{ matrix.distro }}-rmw-zenoh-cpp" \
+            "ros-${{ matrix.distro }}-demo-nodes-cpp" \
+            "ros-${{ matrix.distro }}-example-interfaces" \
+            "ros-${{ matrix.distro }}-action-tutorials-cpp" 2>&1 || true
+          echo "--- C runtime (glibc detects the heap corruption in #303) ---"
+          dpkg-query -W -f='${Package} ${Version}\n' libc6 2>&1 || true
+          echo "::endgroup::"
 
       - name: Fix broken rmw_zenoh_cpp config for Kilted
         if: matrix.distro == 'kilted'
@@ -96,22 +231,32 @@ jobs:
             echo "Fixed rmw_zenoh_cpp config by removing invalid transport_optimization section"
           fi
 
-      - uses: actions/checkout@v4
-
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      # `cache: false` is load-bearing. This action runs its own rust-cache with
+      # a key derived from the JOB ID, which is `interop_test` for every distro
+      # in the matrix -- so the four legs shared one target/. humble is the only
+      # 22.04 image, so it restored proc-macros the 24.04 legs had built and
+      # failed with "GLIBC_2.39 not found". The cache below is per-distro.
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659  # v1
+        with:
+          cache: false
 
       - name: Setup Rust cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2
         with:
-          shared-key: ${{ matrix.distro }}-interop
+          # -v2 discards entries saved while the shared cache above was in use.
+          shared-key: ${{ matrix.distro }}-interop-v2
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@d438492cf8a250514fa2d34b30bc3c0dc37c65ff  # v2
         with:
           tool: cargo-nextest
 
       - name: Run interop tests
         shell: bash
+        env:
+          # Only the lyrical image has a buffer-aware rmw_zenoh_cpp: a skipped buffer test fails there.
+          HIROZ_REQUIRE_BUFFER_RMW: ${{ matrix.distro == 'lyrical' && '1' || '' }}
         run: |
           source /opt/ros/${{ matrix.distro }}/setup.bash
           export RMW_IMPLEMENTATION=rmw_zenoh_cpp
@@ -119,16 +264,20 @@ jobs:
           FEATURES="${{ matrix.hiroz_feature }}"
           if [ "$FEATURES" = "humble" ]; then
             cargo nextest run -p hiroz-tests --profile interop \
-              --no-default-features --features ros-interop,humble
+              --no-default-features --features ros-interop,humble,raw-sub-tests
           else
             cargo nextest run -p hiroz-tests --profile interop \
-              --features "ros-interop,$FEATURES"
-            cargo nextest run -p hiroz-console --profile interop \
+              --features "ros-interop,raw-sub-tests,$FEATURES"
+            # dynamic_subscriber tests are all #[ignore]'d in CI (ros2 topic
+            # pub isn't graph-visible under CI's rmw_zenoh_cpp — see
+            # headless_test.rs). --no-tests=warn keeps that from failing the job.
+            cargo nextest run -p hiroz-union --profile interop \
               --features ros-interop \
-              -E 'test(dynamic_subscriber)'
+              -E 'test(dynamic_subscriber)' \
+              --no-tests=warn
           fi
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff  # v5
         with:
           go-version: '1.23'
           cache: false

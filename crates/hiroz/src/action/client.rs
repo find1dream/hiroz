@@ -233,12 +233,13 @@ impl<'a, A: ZAction> Builder for ZActionClientBuilder<'a, A> {
             })?;
         tracing::debug!("Feedback subscriber created successfully");
 
-        // Create status subscriber with callback for direct message routing
         // Use the action's status_type_info for proper ROS 2 interop
         let status_type_info = Some(A::status_type_info());
+        // The status message has no buffer field, so the subscriber stays out of the buffer group.
         let mut status_sub_builder = self
             .node
-            .create_sub_impl::<StatusMessage>(&status_topic_name, status_type_info);
+            .create_sub_impl::<StatusMessage>(&status_topic_name, status_type_info)
+            .with_buffer_group(crate::BufferGroup::Off);
         if let Some(qos) = self.status_topic_qos {
             status_sub_builder.entity.qos = qos.to_protocol_qos();
         }
@@ -619,6 +620,32 @@ impl<A: ZAction> GoalHandle<A, goal_state::Active> {
         // - Return immediately if the goal is already terminated
         // - Block until termination otherwise
         let res = self.client.get_result(self.id).await;
+
+        // Cleanup Board (Crucial for Memory Safety)
+        self.client.goal_board.active_goals.remove(&self.id);
+
+        res
+    }
+
+    /// Consumes the Active handle and waits for the result, failing if it does
+    /// not arrive before `timeout` elapses.
+    ///
+    /// This is the bounded counterpart to [`result`](Self::result). On timeout
+    /// it returns a structured [`crate::error::Error::Timeout`], detectable via
+    /// [`crate::error::is_timeout`], so language bindings do not each have to
+    /// reinvent their own `tokio::time::timeout` wrapper around `result()`.
+    ///
+    /// The goal is always removed from the board (even on timeout), matching
+    /// the cleanup behaviour of [`result`](Self::result).
+    ///
+    /// # Returns
+    ///
+    /// The result of the action once it completes, or a timeout error.
+    pub async fn result_with_timeout(self, timeout: std::time::Duration) -> Result<A::Result> {
+        let res = match tokio::time::timeout(timeout, self.client.get_result(self.id)).await {
+            Ok(res) => res,
+            Err(_) => Err(crate::error::Error::timeout(timeout)),
+        };
 
         // Cleanup Board (Crucial for Memory Safety)
         self.client.goal_board.active_goals.remove(&self.id);

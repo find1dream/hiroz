@@ -2,13 +2,12 @@
 import msgspec
 from typing import ClassVar
 
-class TransitionDescription(msgspec.Struct, frozen=True, kw_only=True):
-    transition: "lifecycle_msgs.Transition | None" = None
-    start_state: "lifecycle_msgs.State | None" = None
-    goal_state: "lifecycle_msgs.State | None" = None
+class State(msgspec.Struct, frozen=True, kw_only=True):
+    id: int = 0
+    label: str = ""
 
-    __msgtype__: ClassVar[str] = 'lifecycle_msgs/msg/TransitionDescription'
-    __hash__: ClassVar[str] = 'RIHS01_c5f1cd4bb1ad2ba0e3329d4ac7015c52a674a72c1faf7974c37a33f4f6048b28'
+    __msgtype__: ClassVar[str] = 'lifecycle_msgs/msg/State'
+    __hash__: ClassVar[str] = 'RIHS01_dd2d02b82f3ebc858e53c431b1e6e91f3ffc71436fc81d0715214ac6ee2107a0'
 
 class Transition(msgspec.Struct, frozen=True, kw_only=True):
     id: int = 0
@@ -16,6 +15,14 @@ class Transition(msgspec.Struct, frozen=True, kw_only=True):
 
     __msgtype__: ClassVar[str] = 'lifecycle_msgs/msg/Transition'
     __hash__: ClassVar[str] = 'RIHS01_c65d7b31ea134cba4f54fc867b817979be799f7452035cd35fac9b7421fb3424'
+
+class TransitionDescription(msgspec.Struct, frozen=True, kw_only=True):
+    transition: "lifecycle_msgs.Transition | None" = None
+    start_state: "lifecycle_msgs.State | None" = None
+    goal_state: "lifecycle_msgs.State | None" = None
+
+    __msgtype__: ClassVar[str] = 'lifecycle_msgs/msg/TransitionDescription'
+    __hash__: ClassVar[str] = 'RIHS01_c5f1cd4bb1ad2ba0e3329d4ac7015c52a674a72c1faf7974c37a33f4f6048b28'
 
 class TransitionEvent(msgspec.Struct, frozen=True, kw_only=True):
     timestamp: "builtin_interfaces.Time | None" = msgspec.field(default_factory=lambda: {'sec': 0, 'nanosec': 0})
@@ -25,13 +32,6 @@ class TransitionEvent(msgspec.Struct, frozen=True, kw_only=True):
 
     __msgtype__: ClassVar[str] = 'lifecycle_msgs/msg/TransitionEvent'
     __hash__: ClassVar[str] = 'RIHS01_f90405bf3073265eec4847f23ac63298cf2dd3933a6d541be11a9232dd840c32'
-
-class State(msgspec.Struct, frozen=True, kw_only=True):
-    id: int = 0
-    label: str = ""
-
-    __msgtype__: ClassVar[str] = 'lifecycle_msgs/msg/State'
-    __hash__: ClassVar[str] = 'RIHS01_dd2d02b82f3ebc858e53c431b1e6e91f3ffc71436fc81d0715214ac6ee2107a0'
 
 class ChangeStateRequest(msgspec.Struct, frozen=True, kw_only=True):
     transition: "lifecycle_msgs.Transition | None" = None

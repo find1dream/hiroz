@@ -1,7 +1,17 @@
 [package]
 name = "hiroz"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
+description = "Native Rust ROS 2 implementation using Zenoh"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords = ["ros2", "zenoh", "robotics", "middleware", "rclrs"]
+categories = ["network-programming", "science::robotics"]
+
+[package.metadata.docs.rs]
+features = ["jazzy", "rmw-zenoh", "dynamic-schema-loader"]
+rustdoc-args = ["--cfg", "docsrs"]
 
 [lib]
 crate-type = ["lib", "staticlib"]
@@ -11,6 +21,7 @@ clap = { workspace = true, features = ["derive"] }
 flume = { workspace = true }
 serde = { workspace = true, features = ["serde_derive"] }
 tracing = { workspace = true }
+thiserror = { workspace = true }
 zenoh = { workspace = true, default-features = false, features = [
   "transport_tcp",
   "unstable",
@@ -19,6 +30,8 @@ zenoh = { workspace = true, default-features = false, features = [
 ] }
 zenoh-ext = { workspace = true }
 zenoh-buffers = { workspace = true }
+# Lock-free snapshot of the intra-process subscriber list.
+arc-swap = "1.7"
 strum = { workspace = true, features = ["derive"] }
 sha2 = { workspace = true }
 parking_lot = { workspace = true }
@@ -34,8 +47,8 @@ prost = { workspace = true, optional = true }
 pyo3 = { workspace = true, optional = true }
 hiroz-cdr = { workspace = true }
 hiroz-codegen = { workspace = true, optional = true }
-hiroz-derive = { path = "../hiroz-derive" }
-hiroz-protocol = { path = "../hiroz-protocol", default-features = false, features = [
+hiroz-derive = { workspace = true }
+hiroz-protocol = { path = "../hiroz-protocol", version = "0.2.1", default-features = false, features = [
   "std",
 ] }
 hiroz-schema = { workspace = true }
@@ -51,6 +64,8 @@ serial_test = "3.0"
 tracing-subscriber = "0.3"
 
 [build-dependencies]
+# Locates the bundled .msg assets for the embedded schema table (build.rs).
+hiroz-codegen = { workspace = true }
 serde = { workspace = true, features = ["serde_derive"] }
 serde_json = { workspace = true }
 zenoh = { workspace = true, default-features = false, features = [
@@ -74,9 +89,7 @@ dynamic-schema-loader = ["hiroz-codegen"]
 
 # Key expression format selection
 # rmw-zenoh: Compatible with rmw_zenoh_cpp (domain/topic/type/hash format)
-# ros2dds: Compatible with zenoh-bridge-ros2dds (simple topic format)
 rmw-zenoh = ["hiroz-protocol/rmw-zenoh"]
-ros2dds = ["hiroz-protocol/ros2dds"]
 rcl-z = []
 ffi = []
 
@@ -102,6 +115,9 @@ no-rolling = []
 no-kilted = []
 no-lyrical = []
 
+[[test]]
+name = "ffi_last_error"
+required-features = ["ffi"]
 
 # NOTE: Examples that use hiroz-msgs must be built from workspace root
 # since hiroz-msgs depends on hiroz (circular dependency prevents direct dependency)
@@ -186,17 +202,6 @@ required-features = []
 name = "zenoh_router"
 path = "examples/zenoh_router.rs"
 required-features = []
-
-# ros2dds backend examples for interop with zenoh-plugin-ros2dds
-[[example]]
-name = "z_pubsub_ros2dds"
-path = "examples/z_pubsub_ros2dds.rs"
-required-features = ["ros2dds"]
-
-[[example]]
-name = "z_srvcli_ros2dds"
-path = "examples/z_srvcli_ros2dds.rs"
-required-features = ["ros2dds"]
 
 # Dynamic message examples
 [[example]]

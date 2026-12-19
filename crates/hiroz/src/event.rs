@@ -1,6 +1,9 @@
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+
+use crate::reentrancy::TrackedMutex;
 use zenoh::Result;
 
 use crate::GidArray;
@@ -35,10 +38,29 @@ pub struct ZenohEventStatus {
     pub last_policy_kind: u32, // RMW QoS policy kind that caused incompatibility
 }
 
-// Event callback type
-pub type EventCallback = Box<dyn Fn(i32) + Send + Sync>;
+// Event callback type.
+//
+// `Arc` rather than `Box` so that a callback can be *collected* while the
+// registry lock is held and *invoked* after it has been released. Event
+// callbacks are user code (the rmw layer hands them straight to an rclcpp
+// executor), and they routinely re-enter hiroz — querying the graph,
+// publishing, unregistering an entity. Invoking them under the registry guard
+// makes any such re-entry a self-deadlock on a non-reentrant `Mutex`.
+pub type EventCallback = Arc<dyn Fn(i32) + Send + Sync>;
 
-// EventsManager - manages event state for a single publisher/subscription
+/// Event state for a single publisher/subscription.
+///
+/// # The `&mut self` rule
+///
+/// This type is shared as `Arc<Mutex<EventsManager>>`, so **`&mut self` proves
+/// the caller holds that outer mutex**. Any `&mut self` method that invoked a
+/// callback would therefore run user code under a lock the same thread already
+/// holds — and these callbacks re-enter (`rmw_take_event` →
+/// [`RmEventHandle::take_event`], or `set_callback` to re-arm). Non-reentrant
+/// mutex, one thread, no race: a guaranteed deadlock.
+///
+/// So the `&mut self` methods here *return* the callback instead, and
+/// [`update_shared_event_status`] is the entry point holders actually use.
 pub struct EventsManager {
     event_statuses: Vec<ZenohEventStatus>,
     event_callbacks: Vec<Option<EventCallback>>,
@@ -60,33 +82,78 @@ impl EventsManager {
         }
     }
 
+    /// Install a callback, delivering any backlog immediately.
+    ///
+    /// **Only for a caller that owns this manager outright.** It fires the
+    /// backlog while the caller's outer guard is still live — the lock this
+    /// releases is only the *inner* `event_mutex` — so a re-entering callback
+    /// deadlocks. See the `&mut self` note on [`EventsManager`]; holders of an
+    /// `Arc<Mutex<..>>` want [`RmEventHandle::set_callback`] instead.
     pub fn set_callback<F>(&mut self, event_type: ZenohEventType, callback: F)
     where
         F: Fn(i32) + Send + Sync + 'static,
     {
+        let callback: EventCallback = Arc::new(callback);
+        let unread_count = self.install_callback(event_type, callback.clone());
+        // Outside the inner `event_mutex` only — see the note above.
+        if unread_count != 0 {
+            callback(unread_count);
+        }
+    }
+
+    /// Install `callback` and take (clearing) the unread-event backlog.
+    ///
+    /// Deliberately does *not* invoke the callback: the caller fires it after
+    /// releasing every lock it holds, including the outer `Mutex<EventsManager>`
+    /// that [`RmEventHandle`] uses. Returns the backlog count, or 0 if none.
+    pub fn install_callback(&mut self, event_type: ZenohEventType, callback: EventCallback) -> i32 {
         let event_id = event_type as usize;
         let _lock = self.event_mutex.lock().unwrap();
 
-        // If there are unread events, trigger the callback immediately
         let unread_count = self.event_statuses[event_id].total_count_change;
         if unread_count != 0 {
-            callback(unread_count);
             self.event_statuses[event_id].total_count_change = 0;
         }
+        self.event_callbacks[event_id] = Some(callback);
 
-        self.event_callbacks[event_id] = Some(Box::new(callback));
+        unread_count
     }
 
+    /// Record a status change and invoke the registered callback, if any.
+    ///
+    /// Only safe when the caller does not hold the outer `Mutex<EventsManager>`
+    /// — see [`update_shared_event_status`], which is what every holder of an
+    /// `Arc<Mutex<EventsManager>>` must use instead.
     pub fn update_event_status(&mut self, event_type: ZenohEventType, change: i32) {
         self.update_event_status_with_policy(event_type, change, 0);
     }
 
+    /// See [`EventsManager::update_event_status`] for the locking caveat.
     pub fn update_event_status_with_policy(
         &mut self,
         event_type: ZenohEventType,
         change: i32,
         policy_kind: u32,
     ) {
+        if let Some(callback) =
+            self.record_event_status_with_policy(event_type, change, policy_kind)
+        {
+            callback(change);
+        }
+    }
+
+    /// Record a status change and hand back the callback that owes a
+    /// notification, *without* invoking it.
+    ///
+    /// Not invoking is the point: see the `&mut self` note on
+    /// [`EventsManager`]. The caller invokes once every guard is dropped.
+    #[must_use = "the returned callback must be invoked after every guard is dropped"]
+    pub fn record_event_status_with_policy(
+        &mut self,
+        event_type: ZenohEventType,
+        change: i32,
+        policy_kind: u32,
+    ) -> Option<EventCallback> {
         let event_id = event_type as usize;
 
         {
@@ -104,10 +171,7 @@ impl EventsManager {
             }
         }
 
-        // Trigger callback if registered
-        if let Some(ref callback) = self.event_callbacks[event_id] {
-            callback(change);
-        }
+        self.event_callbacks[event_id].clone()
     }
 
     pub fn take_event_status(&mut self, event_type: ZenohEventType) -> ZenohEventStatus {
@@ -128,15 +192,33 @@ impl EventsManager {
     }
 }
 
-// Callback type for triggering graph guard conditions
-pub type GraphGuardConditionTrigger = Box<dyn Fn(*mut std::ffi::c_void) + Send + Sync>;
+/// A graph guard condition this manager may trigger on a graph change.
+///
+/// Registrations are **owned**, not raw pointers, and that is the whole point.
+/// Triggering happens with the registry lock released — it must, since the
+/// trigger re-enters hiroz — and a raw pointer cloned out of the lock is only
+/// valid if something keeps the target alive across the call. Nothing did:
+/// `rmw_destroy_node` unregisters and immediately frees, so a destroy landing
+/// mid-call dereferenced freed memory.
+///
+/// **Implementors must keep [`trigger`] valid after the owning C object is
+/// gone.** The natural shape is state behind its own `Arc`, one reference held
+/// by the C handle and one by this registry.
+///
+/// [`trigger`]: GraphGuardCondition::trigger
+pub trait GraphGuardCondition: Send + Sync {
+    /// Wake whatever is waiting on this guard condition.
+    ///
+    /// Called with no hiroz lock held, possibly concurrently, and possibly
+    /// after the corresponding C handle has been destroyed.
+    fn trigger(&self);
+}
 
 // GraphCache event integration
 pub struct GraphEventManager {
-    event_callbacks: Mutex<HashMap<GidArray, HashMap<ZenohEventType, EventCallback>>>,
-    entity_topics: Mutex<HashMap<GidArray, String>>, // Topic name per registered entity
-    graph_guard_conditions: Mutex<Vec<usize>>,       // Pointers as usize for Send
-    trigger_guard_condition: Mutex<Option<GraphGuardConditionTrigger>>,
+    event_callbacks: TrackedMutex<HashMap<GidArray, HashMap<ZenohEventType, EventCallback>>>,
+    entity_topics: TrackedMutex<HashMap<GidArray, String>>, // Topic name per registered entity
+    graph_guard_conditions: TrackedMutex<Vec<Arc<dyn GraphGuardCondition>>>,
 }
 
 impl Default for GraphEventManager {
@@ -148,15 +230,10 @@ impl Default for GraphEventManager {
 impl GraphEventManager {
     pub fn new() -> Self {
         Self {
-            event_callbacks: Mutex::new(HashMap::new()),
-            entity_topics: Mutex::new(HashMap::new()),
-            graph_guard_conditions: Mutex::new(Vec::new()),
-            trigger_guard_condition: Mutex::new(None),
+            event_callbacks: TrackedMutex::new(HashMap::new()),
+            entity_topics: TrackedMutex::new(HashMap::new()),
+            graph_guard_conditions: TrackedMutex::new(Vec::new()),
         }
-    }
-
-    pub fn set_guard_condition_trigger(&self, trigger: GraphGuardConditionTrigger) {
-        *self.trigger_guard_condition.lock().unwrap() = Some(trigger);
     }
 
     pub fn register_event_callback<F>(
@@ -169,9 +246,11 @@ impl GraphEventManager {
     where
         F: Fn(i32) + Send + Sync + 'static,
     {
-        let mut callbacks = self.event_callbacks.lock().unwrap();
-        let entity_callbacks = callbacks.entry(entity_gid).or_default();
-        entity_callbacks.insert(event_type, Box::new(callback));
+        {
+            let mut callbacks = self.event_callbacks.lock().unwrap();
+            let entity_callbacks = callbacks.entry(entity_gid).or_default();
+            entity_callbacks.insert(event_type, Arc::new(callback));
+        }
 
         let mut topics = self.entity_topics.lock().unwrap();
         topics.insert(entity_gid, topic);
@@ -180,21 +259,36 @@ impl GraphEventManager {
     }
 
     pub fn unregister_entity(&self, entity_gid: &GidArray) {
-        let mut callbacks = self.event_callbacks.lock().unwrap();
-        callbacks.remove(entity_gid);
+        // Scoped so the two registries are never held at the same time.
+        {
+            let mut callbacks = self.event_callbacks.lock().unwrap();
+            callbacks.remove(entity_gid);
+        }
         let mut topics = self.entity_topics.lock().unwrap();
         topics.remove(entity_gid);
     }
 
-    pub fn register_graph_guard_condition(&self, guard_condition: *mut std::ffi::c_void) {
+    /// Register a guard condition to be triggered on every graph change.
+    ///
+    /// The manager keeps the `Arc` alive for as long as it is registered, and
+    /// for the duration of any trigger already in flight — see
+    /// [`GraphGuardCondition`] for why that ownership is load-bearing.
+    pub fn register_graph_guard_condition(&self, guard_condition: Arc<dyn GraphGuardCondition>) {
         let mut conditions = self.graph_guard_conditions.lock().unwrap();
-        conditions.push(guard_condition as usize);
+        conditions.push(guard_condition);
     }
 
-    pub fn unregister_graph_guard_condition(&self, guard_condition: *mut std::ffi::c_void) {
+    /// Stop triggering `guard_condition`.
+    ///
+    /// Identity is `Arc::ptr_eq`, so the caller must pass the same allocation it
+    /// registered. Returning does **not** mean no trigger is in flight: a
+    /// concurrent [`Self::trigger_graph_change`] may already hold its own clone
+    /// and be calling into it. That is exactly why the registration is owned —
+    /// the in-flight call keeps the target alive, so a caller that frees its own
+    /// handle immediately after this returns is still safe.
+    pub fn unregister_graph_guard_condition(&self, guard_condition: &Arc<dyn GraphGuardCondition>) {
         let mut conditions = self.graph_guard_conditions.lock().unwrap();
-        let gc_usize = guard_condition as usize;
-        conditions.retain(|&gc| gc != gc_usize);
+        conditions.retain(|gc| !Arc::ptr_eq(gc, guard_condition));
     }
 
     pub fn trigger_event(&self, entity_gid: &GidArray, event_type: ZenohEventType, change: i32) {
@@ -223,11 +317,20 @@ impl GraphEventManager {
             change
         };
 
-        let callbacks = self.event_callbacks.lock().unwrap();
-        if let Some(entity_callbacks) = callbacks.get(entity_gid)
-            && let Some(callback) = entity_callbacks.get(&event_type)
-        {
-            callback(encoded_change);
+        // Collect under the lock, invoke after it is released — see [`EventCallback`].
+        let callback = {
+            let callbacks = self.event_callbacks.lock().unwrap();
+            callbacks
+                .get(entity_gid)
+                .and_then(|entity_callbacks| entity_callbacks.get(&event_type))
+                .cloned()
+        };
+
+        if let Some(callback) = callback {
+            crate::invoke_user_callback!(
+                "GraphEventManager::trigger_event_with_policy",
+                callback(encoded_change)
+            );
         }
     }
 
@@ -241,13 +344,17 @@ impl GraphEventManager {
 
         let change = if appeared { 1 } else { -1 };
 
-        // Trigger graph guard conditions for ALL graph changes (local and remote)
-        if let Some(ref trigger) = *self.trigger_guard_condition.lock().unwrap() {
-            let guard_conditions = self.graph_guard_conditions.lock().unwrap();
-            for &gc_usize in guard_conditions.iter() {
-                let gc = gc_usize as *mut std::ffi::c_void;
-                trigger(gc);
-            }
+        // Trigger graph guard conditions for ALL graph changes (local and remote).
+        //
+        // Snapshot, release the lock, then call — the trigger is rmw-side code
+        // and may re-enter this manager, so it must not run under the guard.
+        // The snapshot clones `Arc`s rather than raw pointers, which is what
+        // makes releasing the lock safe: a concurrent `rmw_destroy_node` can
+        // unregister and free its C handle here, and each in-flight trigger
+        // still holds the target alive until it returns.
+        let guard_conditions = self.graph_guard_conditions.lock().unwrap().clone();
+        for gc in guard_conditions {
+            gc.trigger();
         }
 
         // Determine which event type based on entity kind
@@ -268,16 +375,29 @@ impl GraphEventManager {
             _ => return,
         };
 
-        let entity_topics = self.entity_topics.lock().unwrap();
-        let callbacks = self.event_callbacks.lock().unwrap();
-        for (entity_gid, entity_callbacks) in callbacks.iter() {
-            // Only notify entities on the same topic
-            if let Some(registered_topic) = entity_topics.get(entity_gid)
-                && registered_topic == changed_topic
-                && let Some(callback) = entity_callbacks.get(&event_type)
-            {
-                callback(change);
-            }
+        // Collect the callbacks to notify, then drop both registry guards before
+        // invoking any of them — see [`EventCallback`]. Locks are taken in the
+        // same order as `register_event_callback` (callbacks, then topics).
+        let to_notify: Vec<EventCallback> = {
+            let callbacks = self.event_callbacks.lock().unwrap();
+            let entity_topics = self.entity_topics.lock().unwrap();
+            callbacks
+                .iter()
+                .filter(|(entity_gid, _)| {
+                    // Only notify entities on the same topic
+                    entity_topics
+                        .get(*entity_gid)
+                        .is_some_and(|registered_topic| registered_topic == changed_topic)
+                })
+                .filter_map(|(_, entity_callbacks)| entity_callbacks.get(&event_type).cloned())
+                .collect()
+        };
+
+        for callback in to_notify {
+            crate::invoke_user_callback!(
+                "GraphEventManager::trigger_graph_change",
+                callback(change)
+            );
         }
     }
 }
@@ -307,6 +427,137 @@ impl EventWaitData {
 
     pub fn set_triggered(&self, triggered: bool) {
         self.triggered.store(triggered, Ordering::Release);
+    }
+}
+
+/// Record an event-status change on a *shared* [`EventsManager`] and fire its
+/// callback with the manager lock released.
+///
+/// Holders of an `Arc<Mutex<EventsManager>>` must use this rather than locking
+/// and calling [`EventsManager::update_event_status`] directly: that keeps the
+/// outer guard alive across the callback, and the callback is user code handed
+/// to an rclcpp executor which routinely calls straight back into the same
+/// manager (`rmw_take_event` → [`RmEventHandle::take_event`]).
+pub fn update_shared_event_status(
+    events_mgr: &Mutex<EventsManager>,
+    event_type: ZenohEventType,
+    change: i32,
+) {
+    update_shared_event_status_with_policy(events_mgr, event_type, change, 0)
+}
+
+/// Detects samples lost **in transit** and raises [`ZenohEventType::MessageLost`].
+///
+/// Every sample carries an [`Attachment`] with the publisher's GID and a
+/// per-publisher sequence number. Holding the last sequence seen from each
+/// publisher makes a gap detectable: receiving `n` when `n - 2` was the last
+/// means one sample never arrived.
+///
+/// [`Attachment`]: crate::attachment::Attachment
+///
+/// # What this does *not* count
+///
+/// A subscriber dropping its own oldest queued sample because the queue is at
+/// its history depth. That sample **arrived** — it updated the last-seen
+/// sequence on the way in — so it produces no gap, and the ROS event does not
+/// claim it. `rmw_zenoh_cpp` draws the line in the same place: its depth-drops
+/// are a debug log, and only sequence gaps raise `MESSAGE_LOST`.
+pub struct MessageLossTracker {
+    events_mgr: Arc<Mutex<EventsManager>>,
+    /// Last sequence number seen per publisher GID.
+    ///
+    /// Its own lock, and never held across the callout below — raising the
+    /// event runs user code, which may re-enter this subscriber.
+    last_seen: Mutex<HashMap<GidArray, i64>>,
+}
+
+impl MessageLossTracker {
+    pub fn new(events_mgr: Arc<Mutex<EventsManager>>) -> Self {
+        Self {
+            events_mgr,
+            last_seen: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Record an arrival, raising the event if it skipped past anything.
+    pub fn observe(&self, source_gid: GidArray, sequence_number: i64) {
+        let lost = {
+            let Ok(mut seen) = self.last_seen.lock() else {
+                return;
+            };
+            match seen.entry(source_gid) {
+                // First sample from this publisher. There is no baseline to
+                // measure against, and a subscriber that joined late has not
+                // "lost" the history it was never sent.
+                Entry::Vacant(slot) => {
+                    slot.insert(sequence_number);
+                    0
+                }
+                Entry::Occupied(mut slot) => {
+                    let high_water = *slot.get();
+                    // The baseline only ever moves **forward**. An arrival at or
+                    // below it is a replay, a retransmit or a reorder — not
+                    // loss — and letting it move the baseline backwards would
+                    // make the *next* ordinary sample look like a gap.
+                    //
+                    // This is a deliberate divergence from `rmw_zenoh_cpp`,
+                    // which uses `std::abs(sn - last)` and rewrites the
+                    // baseline unconditionally. On a `TransientLocal`
+                    // subscriber, history replay delivers older sequence
+                    // numbers as a matter of course, so that shape reports
+                    // phantom loss twice per replayed sample.
+                    if sequence_number <= high_water {
+                        0
+                    } else {
+                        slot.insert(sequence_number);
+                        sequence_number.saturating_sub(high_water).saturating_sub(1)
+                    }
+                }
+            }
+        };
+
+        if lost > 0 {
+            // Clamped rather than truncated: the rmw status field is i32, and a
+            // publisher that restarts its numbering can present an arbitrarily
+            // large apparent jump. (In ROS a restarted endpoint normally gets a
+            // fresh GID and lands in the vacant arm instead.)
+            let lost = lost.min(i64::from(i32::MAX)) as i32;
+            update_shared_event_status(&self.events_mgr, ZenohEventType::MessageLost, lost);
+        }
+    }
+}
+
+/// [`update_shared_event_status`] with a QoS policy kind.
+///
+/// # Known hazard
+///
+/// Releasing the guard also releases the mutual exclusion that used to
+/// serialise this against `RmEventHandle::set_callback`, so a concurrent detach
+/// can return — and rclcpp can free `user_data` — between the clone below and
+/// the call. The `Arc` keeps the *closure* alive; nothing owns the raw C
+/// pointer it captured.
+///
+/// Do not "fix" this by re-locking (that is the deadlock this removes) or by a
+/// flag checked in the closure (the free can land between check and call).
+/// Tracked with the design in hiroz#287.
+pub fn update_shared_event_status_with_policy(
+    events_mgr: &Mutex<EventsManager>,
+    event_type: ZenohEventType,
+    change: i32,
+    policy_kind: u32,
+) {
+    // The guard is bound to its own `let` inside a block on purpose. Written as
+    // a `match`/`if let` scrutinee it would stay alive across the invocation
+    // below and silently reinstate the deadlock this function exists to remove.
+    let callback = {
+        let Ok(mut mgr) = events_mgr.lock() else {
+            return;
+        };
+        mgr.record_event_status_with_policy(event_type, change, policy_kind)
+    };
+
+    if let Some(callback) = callback {
+        callback(change);
     }
 }
 
@@ -349,8 +600,16 @@ impl RmEventHandle {
     where
         F: Fn(i32) + Send + Sync + 'static,
     {
-        let mut mgr = self.events_mgr.lock().unwrap();
-        mgr.set_callback(self.event_type, callback);
+        let callback: EventCallback = Arc::new(callback);
+        // Install under the manager lock; fire the backlog notification after it
+        // is released so the callback may re-enter this handle.
+        let unread_count = {
+            let mut mgr = self.events_mgr.lock().unwrap();
+            mgr.install_callback(self.event_type, callback.clone())
+        };
+        if unread_count != 0 {
+            callback(unread_count);
+        }
     }
 }
 
@@ -377,6 +636,88 @@ mod tests {
         assert!(!status.changed);
         assert_eq!(status.total_count, 0);
         assert_eq!(status.current_count, 0);
+    }
+
+    /// Drive a tracker through a sequence of arrivals and return the total
+    /// `MessageLost` count it reported.
+    fn losses_for(arrivals: &[(u8, i64)]) -> i32 {
+        let mgr = Arc::new(Mutex::new(EventsManager::new(gid(1))));
+        let tracker = MessageLossTracker::new(mgr.clone());
+        for &(publisher, sn) in arrivals {
+            tracker.observe(gid(publisher), sn);
+        }
+        mgr.lock()
+            .unwrap()
+            .take_event_status(ZenohEventType::MessageLost)
+            .total_count
+    }
+
+    #[test]
+    fn message_loss_is_counted_from_sequence_gaps() {
+        // 0,1,2 contiguous → nothing lost. Then 5 skips 3 and 4.
+        assert_eq!(losses_for(&[(1, 0), (1, 1), (1, 2), (1, 5)]), 2);
+    }
+
+    #[test]
+    fn message_loss_ignores_the_first_sample_from_a_publisher() {
+        // A late joiner's first sample has no baseline. Reporting `sn` as the
+        // loss count would make every subscriber that starts late look lossy.
+        assert_eq!(losses_for(&[(1, 9_000)]), 0);
+    }
+
+    #[test]
+    fn message_loss_is_tracked_per_publisher() {
+        // Interleaved publishers each keep their own baseline; without that,
+        // alternating 0,0,1,1 reads as a gap on every other sample.
+        assert_eq!(losses_for(&[(1, 0), (2, 0), (1, 1), (2, 1)]), 0);
+    }
+
+    #[test]
+    fn message_loss_ignores_reorder_and_republish() {
+        // A non-positive difference is a retransmit, a reorder, or a publisher
+        // that restarted its numbering — none of which is loss.
+        assert_eq!(losses_for(&[(1, 5), (1, 3), (1, 5), (1, 0)]), 0);
+    }
+
+    /// A replayed sample must not make the *next* ordinary one look like a gap.
+    ///
+    /// This is the case `rmw_zenoh_cpp` gets wrong: `std::abs(sn - last)` plus
+    /// an unconditional baseline rewrite reports 1 lost for the replay and 2
+    /// more for the sample after it. Every `TransientLocal` subscriber replays
+    /// history, so it is reachable rather than theoretical.
+    #[test]
+    fn message_loss_survives_a_transient_local_replay() {
+        assert_eq!(losses_for(&[(1, 5), (1, 3), (1, 6)]), 0);
+    }
+
+    #[test]
+    fn message_loss_clamps_an_implausible_jump() {
+        // A restarted publisher can present an arbitrarily large apparent gap;
+        // the rmw status field is i32, so it must saturate rather than wrap.
+        assert_eq!(losses_for(&[(1, 0), (1, i64::MAX)]), i32::MAX);
+    }
+
+    /// A publisher that restarts and reuses its GID, but resets its sequence
+    /// counter to something *below* the old high-water mark, has real gaps in
+    /// its new stream silently undercounted as zero until its sequence number
+    /// climbs back past that old mark.
+    ///
+    /// `endpoint_gid` is derived from the zenoh session id plus the entity id,
+    /// not from anything ROS assigns fresh per process, so "a restarted
+    /// endpoint normally gets a fresh GID" does not hold for a deployment
+    /// with a pinned/deterministic session id. This is a known, intentional
+    /// tradeoff of always treating `sn <= high_water` as replay rather than
+    /// loss (see `message_loss_survives_a_transient_local_replay` above,
+    /// which needs exactly that rule to avoid `rmw_zenoh_cpp`'s phantom
+    /// double-count on `TransientLocal` history replay) — pinned here as
+    /// intentional and tracked, not accidental. See circle/hiroz#207.
+    #[test]
+    fn message_loss_undercounts_after_a_same_gid_publisher_restart() {
+        // Baseline established high (100), then the publisher "restarts":
+        // same GID, sequence numbers reset low. `5` skips `2, 3, 4` in the
+        // new stream -- a real 3-sample gap -- but every arrival is `<= 100`,
+        // so the tracker reports zero throughout.
+        assert_eq!(losses_for(&[(1, 100), (1, 1), (1, 5)]), 0);
     }
 
     #[test]
@@ -566,5 +907,48 @@ mod tests {
             .unwrap()
             .update_event_status(ZenohEventType::LivelinessChanged, 3);
         assert_eq!(*fired.lock().unwrap(), 3);
+    }
+
+    /// The registry must **own** what it registers — the invariant that makes
+    /// triggering outside the lock safe. See [`GraphGuardCondition`].
+    ///
+    /// Pins the deterministic half: the registry keeps the value alive after
+    /// the registrant drops its handle, and releases it on unregister. It does
+    /// not try to schedule the destroy-during-trigger race, which would be a
+    /// timing test — ownership is what makes that race harmless.
+    #[test]
+    fn graph_guard_condition_registration_is_owned_by_the_manager() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingGc(Arc<AtomicUsize>);
+        impl GraphGuardCondition for CountingGc {
+            fn trigger(&self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let mgr = GraphEventManager::new();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let gc: Arc<dyn GraphGuardCondition> = Arc::new(CountingGc(hits.clone()));
+        let weak = Arc::downgrade(&gc);
+
+        mgr.register_graph_guard_condition(gc.clone());
+        drop(gc);
+        let held = weak.upgrade().expect(
+            "the manager must keep the registration alive after the registrant drops its handle; \
+             otherwise a trigger issued outside the lock dereferences freed memory",
+        );
+
+        // Still reachable and callable through the registry's own reference.
+        held.trigger();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        mgr.unregister_graph_guard_condition(&held);
+        drop(held);
+        assert!(
+            weak.upgrade().is_none(),
+            "unregister must release the registry's reference, or registrations leak for the \
+             life of the process",
+        );
     }
 }

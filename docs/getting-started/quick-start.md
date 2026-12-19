@@ -9,8 +9,7 @@ Pre-built artifacts are available on the [Releases page](https://github.com/Zett
 
 | Artifact | Use case | Install |
 |---|---|---|
-| `hiroz-console` binary | Monitor any ROS 2 / hiroz system | [Console docs](../tools/console.md#installation) |
-| `hiroz-bridge` binary | Bridge Humble ↔ Jazzy/Kilted/Lyrical | [Bridge docs](../user-guide/bridge.md#installation) |
+| `hu` binary | Monitor and introspect any ROS 2 / hiroz system | Forthcoming — not yet a release artifact; [build from source](../tools/hu.md#installation) |
 | `hiroz_py` Python wheel | Python pub/sub & services | [Python quick start](../bindings/python-quick-start.md) |
 | `libhiroz` Go library | Go pub/sub & services | [Go quick start](../bindings/go-quick-start.md) |
 
@@ -51,7 +50,7 @@ The router is a lightweight process that lets nodes find each other — think of
 **Terminal 1 — Start the Router:**
 
 ```bash
-cargo run --example zenoh_router
+hu router
 ```
 
 ### Run the Pub/Sub Example
@@ -82,6 +81,8 @@ The example you just ran does four things:
 3. **Publishes** — `node.create_pub::<RosString>("/chatter")` sends CDR-serialized ROS 2 messages on a topic.
 4. **Subscribes** — `node.create_sub::<RosString>("/chatter")` receives and deserializes them asynchronously.
 
+The talker also calls `.with_type_description_service()` when building its node. That is what lets consumers with no compiled knowledge of the message type — `hu meter echo /chatter`, dynamic subscribers, bridges — fetch the schema and decode what it publishes. ROS 2's own client libraries serve that service by default; a hiroz node must opt in, so a node of your own needs the same call.
+
 The full example source (with CLI flags and multi-backend support) is at [`examples/z_pubsub.rs`](https://github.com/ZettaScaleLabs/hiroz/blob/main/crates/hiroz/examples/z_pubsub.rs) in the repository.
 
 ---
@@ -92,7 +93,7 @@ Ready to build your own hiroz application? Follow these steps to create a new pr
 
 ### 1. Install the Zenoh Router
 
-Since you won't have access to the `zenoh_router` example outside the hiroz repository, you'll need to install a Zenoh router. Here are the quickest options:
+Outside the hiroz repository you'll need a Zenoh router — either the standalone `hu router` command (if you have the `hu` tool installed) or one of the quickest options below:
 
 **Option A: Using cargo (if you have Rust):**
 

@@ -28,6 +28,7 @@ use crate::{
     msg::{SerdeCdrSerdes, ZDeserializer, ZSerializer},
     pubsub::{ZPub, ZPubBuilder},
     qos::{QosDurability, QosHistory, QosProfile, QosReliability},
+    reentrancy::TrackedRwLock,
     service::ZServerBuilder,
 };
 
@@ -39,17 +40,25 @@ type BoxedServer = Arc<dyn std::any::Any + Send + Sync>;
 pub(crate) struct ParameterServiceConfig<'a> {
     pub session: Arc<Session>,
     pub graph: Arc<crate::graph::Graph>,
+    pub domain_id: usize,
+    pub keyexpr_format: hiroz_protocol::KeyExprFormat,
     pub node_name: &'a str,
     pub namespace: &'a str,
+    pub enclave: &'a str,
     pub node_id: usize,
     pub counter: &'a GlobalCounter,
     pub clock: &'a crate::time::ZClock,
     pub overrides: HashMap<String, ParameterValue>,
+    /// This node's type description service, if enabled. When present, the six
+    /// built-in parameter services' Request/Response schemas are registered
+    /// with it so `ZNode::discover_service_schema` can resolve them (see
+    /// `wire_types::register_parameter_schemas`).
+    pub type_desc_service: Option<&'a crate::dynamic::TypeDescriptionService>,
 }
 
 struct ParameterState {
     store: RwLock<ParameterStore>,
-    on_set_callback: RwLock<Option<SetCallback>>,
+    on_set_callback: TrackedRwLock<Option<SetCallback>>,
     event_publisher: ZPub<WireParameterEvent, SerdeCdrSerdes<WireParameterEvent>>,
     node_fqn: String,
 }
@@ -183,13 +192,31 @@ impl ParameterState {
             }
         }
 
-        if let Ok(cb_guard) = self.on_set_callback.read()
-            && let Some(cb) = cb_guard.as_ref()
-        {
+        // Clone the `Arc` out and drop the guard before invoking. Holding
+        // `on_set_callback.read()` across the call breaks two paths reachable
+        // from the public API:
+        //
+        // * `on_set_parameters` from inside the callback wants `write()` on a
+        //   thread already holding the read guard — deadlock, no race needed;
+        // * `set_parameter` re-enters `validate_and_apply` and takes `read()`
+        //   recursively, which `std::sync::RwLock` does not guarantee — it
+        //   deadlocks if a writer queues between the two.
+        //
+        // `SetCallback` is already an `Arc`, so this costs one refcount bump.
+        let callback: Option<SetCallback> = self
+            .on_set_callback
+            .read()
+            .ok()
+            .and_then(|guard| guard.as_ref().cloned());
+
+        if let Some(cb) = callback.as_ref() {
             if atomic {
                 // Atomic: call callback once with all params; on rejection fail all.
                 if results.iter().all(|r| r.successful) {
-                    let cb_result = cb(params);
+                    let cb_result = crate::invoke_user_callback!(
+                        "ParameterState::validate_and_apply (atomic)",
+                        cb(params)
+                    );
                     if !cb_result.successful {
                         return params
                             .iter()
@@ -201,7 +228,10 @@ impl ParameterState {
                 // Non-atomic (ROS 2 spec): call callback once per parameter independently.
                 for (i, param) in params.iter().enumerate() {
                     if results[i].successful {
-                        let cb_result = cb(std::slice::from_ref(param));
+                        let cb_result = crate::invoke_user_callback!(
+                            "ParameterState::validate_and_apply (per-parameter)",
+                            cb(std::slice::from_ref(param))
+                        );
                         if !cb_result.successful {
                             results[i] = SetParametersResult::failure(cb_result.reason);
                         }
@@ -257,20 +287,28 @@ impl ParameterService {
         let ParameterServiceConfig {
             session,
             graph,
+            domain_id,
+            keyexpr_format,
             node_name,
             namespace,
+            enclave,
             node_id,
             counter,
             clock,
             overrides,
+            type_desc_service,
         } = config;
+
+        if let Some(tds) = type_desc_service {
+            wire_types::register_parameter_schemas(tds);
+        }
         let node_entity = NodeEntity::new(
-            0,
+            domain_id,
             session.zid(),
             node_id,
             node_name.to_string(),
             namespace.to_string(),
-            String::new(),
+            enclave.to_string(),
         );
 
         // Compute node fully-qualified name for parameter events
@@ -290,8 +328,6 @@ impl ParameterService {
                 type_info: Some(type_info),
                 qos: Default::default(),
             };
-
-        let ke_format = hiroz_protocol::KeyExprFormat::default();
 
         // ── /parameter_events publisher ───────────────────────────────────────
         let pub_entity = EndpointEntity {
@@ -319,9 +355,11 @@ impl ParameterService {
                 clock: clock.clone(),
                 with_attachment: true,
                 shm_config: None,
-                keyexpr_format: ke_format,
+                keyexpr_format: keyexpr_format.clone(),
                 dyn_schema: None,
                 encoding: None,
+                locality: None,
+                intra_process_only: false,
                 _phantom_data: Default::default(),
             };
 
@@ -331,7 +369,7 @@ impl ParameterService {
             } else {
                 ParameterStore::with_overrides(overrides)
             }),
-            on_set_callback: RwLock::new(None),
+            on_set_callback: TrackedRwLock::new(None),
             event_publisher: pub_builder.build()?,
             node_fqn,
         });
@@ -348,7 +386,7 @@ impl ParameterService {
                 entity,
                 session: session.clone(),
                 clock: clock.clone(),
-                keyexpr_format: ke_format,
+                keyexpr_format: keyexpr_format.clone(),
                 _phantom_data: Default::default(),
             };
             builder.build_with_callback(move |query| {
@@ -368,7 +406,7 @@ impl ParameterService {
                 entity,
                 session: session.clone(),
                 clock: clock.clone(),
-                keyexpr_format: ke_format,
+                keyexpr_format: keyexpr_format.clone(),
                 _phantom_data: Default::default(),
             };
             builder.build_with_callback(move |query| {
@@ -388,7 +426,7 @@ impl ParameterService {
                 entity,
                 session: session.clone(),
                 clock: clock.clone(),
-                keyexpr_format: ke_format,
+                keyexpr_format: keyexpr_format.clone(),
                 _phantom_data: Default::default(),
             };
             builder.build_with_callback(move |query| {
@@ -408,7 +446,7 @@ impl ParameterService {
                 entity,
                 session: session.clone(),
                 clock: clock.clone(),
-                keyexpr_format: ke_format,
+                keyexpr_format: keyexpr_format.clone(),
                 _phantom_data: Default::default(),
             };
             builder.build_with_callback(move |query| {
@@ -428,7 +466,7 @@ impl ParameterService {
                 entity,
                 session: session.clone(),
                 clock: clock.clone(),
-                keyexpr_format: ke_format,
+                keyexpr_format: keyexpr_format.clone(),
                 _phantom_data: Default::default(),
             };
             builder.build_with_callback(move |query| {
@@ -448,7 +486,7 @@ impl ParameterService {
                 entity,
                 session: session.clone(),
                 clock: clock.clone(),
-                keyexpr_format: ke_format,
+                keyexpr_format: keyexpr_format.clone(),
                 _phantom_data: Default::default(),
             };
             builder.build_with_callback(move |query| {

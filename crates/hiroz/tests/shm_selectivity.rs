@@ -113,7 +113,6 @@ fn make_image(width: u32, height: u32) -> Image {
         is_bigendian: 0,
         step,
         data: ZBuf::from(data),
-        ..Default::default()
     }
 }
 

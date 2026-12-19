@@ -1,8 +1,10 @@
 [workspace.package]
-version = "0.1.0"
+version = "0.2.1"
 edition = "2024"
 description = "Native Rust ROS 2 implementation using Zenoh"
 homepage = "https://github.com/ZettaScaleLabs/hiroz"
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/ZettaScaleLabs/hiroz"
 
 [workspace]
 resolver = "2"
@@ -18,9 +20,16 @@ members = [
   "crates/hiroz-msgs",
   "crates/hiroz-tests",
   "crates/hiroz-tf",
-  "crates/hiroz-console",
-  "crates/hiroz-bridge",
+  "crates/hiroz-union",
   "crates/hiroz/examples/protobuf_demo",
+]
+# WASM plugins require --target wasm32-wasip2 and cannot be compiled as part of a
+# native workspace build. Build them explicitly:
+#   cargo build -p hu-meter --target wasm32-wasip2 --manifest-path crates/hiroz-union/plugins/hu-meter/Cargo.toml
+exclude = [
+  "crates/hiroz-union/plugins/hu-meter",
+  "crates/hiroz-union/plugins/hu-monitor",
+  "crates/hiroz-union/plugins/hu-plugin-template",
 ]
 default-members = ["crates/hiroz", "crates/hiroz-codegen"]
 # Note: protobuf_demo is an advanced example demonstrating protobuf serialization
@@ -30,14 +39,15 @@ default-members = ["crates/hiroz", "crates/hiroz-codegen"]
 
 [workspace.dependencies]
 # Workspace members
-hiroz = { version = "*", path = "crates/hiroz" }
-hiroz-codegen = { version = "*", path = "crates/hiroz-codegen" }
-hiroz-protocol = { version = "*", path = "crates/hiroz-protocol" }
-rmw-zenoh-rs = { version = "*", path = "crates/rmw-zenoh-rs" }
-hiroz-schema = { version = "*", path = "crates/hiroz-schema" }
+hiroz = { version = "0.2.1", path = "crates/hiroz" }
+hiroz-codegen = { version = "0.2.1", path = "crates/hiroz-codegen" }
+hiroz-protocol = { version = "0.2.1", path = "crates/hiroz-protocol" }
+rmw-zenoh-rs = { version = "0.2.1", path = "crates/rmw-zenoh-rs" }
+hiroz-schema = { version = "0.2.1", path = "crates/hiroz-schema" }
 
 # Serialization
-hiroz-cdr = { path = "crates/hiroz-cdr" }
+hiroz-cdr = { version = "0.2.1", path = "crates/hiroz-cdr" }
+hiroz-derive = { version = "0.2.1", path = "crates/hiroz-derive" }
 serde = "1.0.219"
 serde_bytes = "0.11"
 serde_json = "1.0"
@@ -63,6 +73,7 @@ event-listener = "5"
 
 # Utilities
 tracing = "0.1.41"
+thiserror = "2.0"
 strum = "0.27.2"
 sha2 = "0.10.9"
 slab = "0.4.11"

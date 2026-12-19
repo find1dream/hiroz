@@ -2,6 +2,14 @@
 import msgspec
 from typing import ClassVar
 
+class Field(msgspec.Struct, frozen=True, kw_only=True):
+    name: str = ""
+    type: "type_description_interfaces.FieldType | None" = None
+    default_value: str = ""
+
+    __msgtype__: ClassVar[str] = 'type_description_interfaces/msg/Field'
+    __hash__: ClassVar[str] = 'RIHS01_c0b01379cd4226281285ccaf6be46653968f855f7c5e41614ff5d7a854efef7c'
+
 class FieldType(msgspec.Struct, frozen=True, kw_only=True):
     type_id: int = 0
     capacity: int = 0
@@ -10,14 +18,6 @@ class FieldType(msgspec.Struct, frozen=True, kw_only=True):
 
     __msgtype__: ClassVar[str] = 'type_description_interfaces/msg/FieldType'
     __hash__: ClassVar[str] = 'RIHS01_a70b6dd919645a03a3586f7f821defbc886ea3e531a1d95cc0f380a3973ccaa6'
-
-class TypeSource(msgspec.Struct, frozen=True, kw_only=True):
-    type_name: str = ""
-    encoding: str = ""
-    raw_file_contents: str = ""
-
-    __msgtype__: ClassVar[str] = 'type_description_interfaces/msg/TypeSource'
-    __hash__: ClassVar[str] = 'RIHS01_faeaec7596c04ecf5b6e99ad225e4c7cbb997ad5435f793526fb3984d011aae5'
 
 class IndividualTypeDescription(msgspec.Struct, frozen=True, kw_only=True):
     type_name: str = ""
@@ -40,13 +40,13 @@ class TypeDescription(msgspec.Struct, frozen=True, kw_only=True):
     __msgtype__: ClassVar[str] = 'type_description_interfaces/msg/TypeDescription'
     __hash__: ClassVar[str] = 'RIHS01_739f2508c9fa3a6f330913ff5b9d25fb74159a077da71e1087f51a60c12a080b'
 
-class Field(msgspec.Struct, frozen=True, kw_only=True):
-    name: str = ""
-    type: "type_description_interfaces.FieldType | None" = None
-    default_value: str = ""
+class TypeSource(msgspec.Struct, frozen=True, kw_only=True):
+    type_name: str = ""
+    encoding: str = ""
+    raw_file_contents: str = ""
 
-    __msgtype__: ClassVar[str] = 'type_description_interfaces/msg/Field'
-    __hash__: ClassVar[str] = 'RIHS01_c0b01379cd4226281285ccaf6be46653968f855f7c5e41614ff5d7a854efef7c'
+    __msgtype__: ClassVar[str] = 'type_description_interfaces/msg/TypeSource'
+    __hash__: ClassVar[str] = 'RIHS01_faeaec7596c04ecf5b6e99ad225e4c7cbb997ad5435f793526fb3984d011aae5'
 
 class GetTypeDescriptionRequest(msgspec.Struct, frozen=True, kw_only=True):
     type_name: str = ""

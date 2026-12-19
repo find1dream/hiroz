@@ -9,9 +9,11 @@ use std::{
 use tokio::sync::Notify;
 use tracing::debug;
 
+#[cfg(test)]
+use crate::entity::ADMIN_SPACE;
 use crate::entity::{
-    ACTION_SERVER_SERVICE_SUFFIXES, ACTION_SERVER_TOPIC_SUFFIXES, ADMIN_SPACE, EndpointEntity,
-    EndpointKind, Entity, LivelinessKE, NodeKey, Topic, action_name_from_topic,
+    ACTION_SERVER_SERVICE_SUFFIXES, ACTION_SERVER_TOPIC_SUFFIXES, EndpointEntity, EndpointKind,
+    Entity, LivelinessKE, NodeKey, Topic, action_name_from_topic,
 };
 use crate::event::GraphEventManager;
 use tracing;
@@ -33,18 +35,6 @@ pub struct GraphSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::entity::{EndpointEntity, EndpointKind};
-
-    #[test]
-    fn test_key_expr_origin_zid_supports_ros2dds_tokens() {
-        let zid: ZenohId = "1234567890abcdef1234567890abcdef".parse().unwrap();
-        let key_expr: KeyExpr<'static> = "@/1234567890abcdef1234567890abcdef/@ros2_lv/MP/chatter/std_msgs\u{00A7}msg\u{00A7}String"
-            .to_string()
-            .try_into()
-            .unwrap();
-
-        assert_eq!(key_expr_origin_zid(&key_expr), Some(zid));
-    }
 
     #[test]
     fn test_key_expr_origin_zid_supports_rmw_zenoh_tokens() {
@@ -54,25 +44,6 @@ mod tests {
             .unwrap();
 
         assert_eq!(key_expr_origin_zid(&key_expr), Some(zid));
-    }
-
-    #[test]
-    fn test_entity_matches_local_zid_for_ros2dds_endpoint_without_node_identity() {
-        let zid: ZenohId = "1234567890abcdef1234567890abcdef".parse().unwrap();
-        let entity = Entity::Endpoint(EndpointEntity {
-            id: 1,
-            node: None,
-            kind: EndpointKind::Publisher,
-            topic: "/chatter".to_string(),
-            type_info: None,
-            qos: Default::default(),
-        });
-        let key_expr: KeyExpr<'static> = "@/1234567890abcdef1234567890abcdef/@ros2_lv/MP/chatter/std_msgs\u{00A7}msg\u{00A7}String"
-            .to_string()
-            .try_into()
-            .unwrap();
-
-        assert!(entity_matches_local_zid(&entity, &key_expr, zid));
     }
 }
 
@@ -115,20 +86,6 @@ fn key_expr_origin_zid(key_expr: &KeyExpr) -> Option<ZenohId> {
         }
         _ => None,
     }
-}
-
-#[cfg(test)]
-fn entity_matches_local_zid(entity: &Entity, key_expr: &KeyExpr, local_zid: ZenohId) -> bool {
-    let owner_zid = match entity {
-        Entity::Node(node) => Some(node.z_id),
-        Entity::Endpoint(endpoint) => endpoint
-            .node
-            .as_ref()
-            .map(|node| node.z_id)
-            .or_else(|| key_expr_origin_zid(key_expr)),
-    };
-
-    owner_zid.is_some_and(|zid| zid == local_zid)
 }
 
 /// Returns true if `(kind, topic)` is an action server sub-endpoint that should be
@@ -499,25 +456,14 @@ impl Graph {
         domain_id: usize,
         format: hiroz_protocol::KeyExprFormat,
     ) -> Result<Self> {
-        let liveliness_pattern = match format {
-            hiroz_protocol::KeyExprFormat::RmwZenoh => {
-                format!("{ADMIN_SPACE}/{domain_id}/**")
-            }
-            hiroz_protocol::KeyExprFormat::Ros2Dds => "@/*/@ros2_lv/**".to_string(),
-            _ => {
-                return Err(zenoh::Error::from(format!(
-                    "unsupported key expression format for graph construction: {:?}",
-                    format
-                )));
-            }
-        };
+        let liveliness_pattern = format.liveliness_pattern(domain_id);
 
         Self::new_with_pattern(session, domain_id, liveliness_pattern, move |ke| {
             format.parse_liveliness(ke)
         })
     }
 
-    async fn wait_until<F>(&self, timeout: Duration, predicate: F) -> bool
+    pub(crate) async fn wait_until<F>(&self, timeout: Duration, predicate: F) -> bool
     where
         F: Fn(&Self) -> bool,
     {
@@ -544,17 +490,88 @@ impl Graph {
         }
     }
 
+    /// True if the graph holds any entity whose owning node zid is not in
+    /// `exclude`. A multi-session process (e.g. `hu`) sees its own tokens echoed
+    /// back; passing its own session zids as `exclude` distinguishes a genuine
+    /// external participant from only-our-own-tokens, which emptiness cannot.
+    pub fn has_external_entity(&self, exclude: &[ZenohId]) -> bool {
+        let mut data = self.data.lock();
+        if !data.cached.is_empty() {
+            data.parse();
+        }
+        data.parsed.values().any(|entity| match &**entity {
+            Entity::Node(node) => !exclude.contains(&node.z_id),
+            Entity::Endpoint(endpoint) => match endpoint.node.as_ref() {
+                Some(node) => !exclude.contains(&node.z_id),
+                // No node identity means no zid to match — treat as external.
+                None => true,
+            },
+        })
+    }
+
+    /// Barrier for one-shot `hu` commands before they snapshot the graph: wait for
+    /// an external participant, then for the graph to go quiet (waiting for quiet
+    /// alone can read a not-yet-populated graph as settled). `exclude` is the
+    /// caller's own session zids, so echoed self-tokens don't count.
+    ///
+    /// Returns `true` once an external entity is present and the graph has gone
+    /// quiet for `quiet` (or `timeout` elapsed with it still present). Returns
+    /// `false` only if `timeout` elapsed with no external entity.
+    pub async fn wait_for_external_settled(
+        &self,
+        exclude: &[ZenohId],
+        quiet: Duration,
+        timeout: Duration,
+    ) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        // Phase 1: block until at least one external entity appears.
+        loop {
+            let notified = self.change_notify.notified();
+            tokio::pin!(notified);
+            if self.has_external_entity(exclude) {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            if tokio::time::timeout(remaining, &mut notified)
+                .await
+                .is_err()
+            {
+                return self.has_external_entity(exclude);
+            }
+        }
+        // Phase 2: an external entity is present; wait for the graph to go quiet
+        // so a multi-endpoint participant is fully reflected, capped at the
+        // deadline.
+        loop {
+            let notified = self.change_notify.notified();
+            tokio::pin!(notified);
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return true;
+            }
+            let quiet_window = quiet.min(remaining);
+            if tokio::time::timeout(quiet_window, &mut notified)
+                .await
+                .is_err()
+            {
+                return true;
+            }
+        }
+    }
+
     /// Create a new Graph with a custom liveliness subscription pattern and parser
     ///
     /// # Arguments
     /// * `session` - Zenoh session
-    /// * `domain_id` - ROS domain ID (used for filtering, may not be in pattern for ros2dds)
+    /// * `domain_id` - ROS domain ID
     /// * `liveliness_pattern` - Liveliness key expression pattern to subscribe to
     /// * `parser` - Function to parse liveliness key expressions into Entity
     ///
-    /// # Backend Patterns
+    /// # Pattern
     /// * RmwZenoh: `@ros2_lv/{domain_id}/**`
-    /// * Ros2Dds: `@/*/@ros2_lv/**`
     pub fn new_with_pattern<F>(
         session: &Session,
         _domain_id: usize,
@@ -583,7 +600,6 @@ impl Graph {
             .declare_subscriber(&liveliness_pattern)
             .history(true)
             .callback(move |sample| {
-                let mut graph_data_guard = c_graph_data.lock();
                 let key_expr = sample.key_expr().to_owned();
                 let ke = LivelinessKE(key_expr.clone());
                 tracing::debug!(
@@ -592,6 +608,11 @@ impl Graph {
                     sample.kind()
                 );
 
+                // `trigger_graph_change` runs user/rmw event callbacks, which routinely
+                // re-enter the graph (counting publishers, publishing, registering
+                // entities). `data` is a non-reentrant mutex, so it must never be held
+                // across that call — hence the tight scopes below. `add_local_entity`
+                // already follows this rule.
                 match sample.kind() {
                     SampleKind::Put => {
                         debug!("[GRF] Entity appeared: {}", ke.0);
@@ -608,26 +629,35 @@ impl Graph {
                             }
                         };
 
-                        // Only insert if not already parsed (avoid duplicates from liveliness query)
-                        let already_parsed = graph_data_guard.parsed.contains_key(&ke);
-                        let already_cached = graph_data_guard.cached.contains(&ke);
-                        tracing::debug!(
-                            "  Check: parsed={}, cached={}, parsed.len()={}, cached.len()={}",
-                            already_parsed,
-                            already_cached,
-                            graph_data_guard.parsed.len(),
-                            graph_data_guard.cached.len()
-                        );
-                        if already_parsed {
-                            tracing::debug!("  Skipping - already in parsed");
-                        } else if already_cached {
-                            tracing::debug!("  Skipping - already in cached");
-                        } else {
-                            tracing::debug!("  Adding to cached");
-                            graph_data_guard.insert(ke.clone());
-                        }
+                        let already_parsed = {
+                            let mut graph_data_guard = c_graph_data.lock();
+
+                            // Only insert if not already parsed (avoid duplicates from
+                            // liveliness query)
+                            let already_parsed = graph_data_guard.parsed.contains_key(&ke);
+                            let already_cached = graph_data_guard.cached.contains(&ke);
+                            tracing::debug!(
+                                "  Check: parsed={}, cached={}, parsed.len()={}, cached.len()={}",
+                                already_parsed,
+                                already_cached,
+                                graph_data_guard.parsed.len(),
+                                graph_data_guard.cached.len()
+                            );
+                            if already_parsed {
+                                tracing::debug!("  Skipping - already in parsed");
+                            } else if already_cached {
+                                tracing::debug!("  Skipping - already in cached");
+                            } else {
+                                tracing::debug!("  Adding to cached");
+                                graph_data_guard.insert(ke.clone());
+                            }
+                            already_parsed
+                        };
+
                         // Only fire the event for genuinely new entities; if add_local_entity
                         // already inserted and fired for this key, don't fire a second time.
+                        // Fires after the insert, as before — a callback that queries the
+                        // graph sees the new entity.
                         if !already_parsed && let Some(entity) = parsed_entity {
                             tracing::debug!("Successfully parsed entity: {:?}", entity);
                             c_event_manager.trigger_graph_change(&entity, true, c_zid);
@@ -638,20 +668,20 @@ impl Graph {
                     SampleKind::Delete => {
                         debug!("[GRF] Entity disappeared: {}", ke.0);
                         tracing::debug!("Graph subscriber: DELETE {}", key_expr.as_str());
-                        // Trigger graph change events before removal using backend-specific parser
+                        // Trigger graph change events before removal using backend-specific
+                        // parser — a callback still observes the disappearing entity, as
+                        // before.
                         if let Ok(entity) = callback_parser(&key_expr) {
                             c_event_manager.trigger_graph_change(&entity, false, c_zid);
                         }
-                        graph_data_guard.remove(&ke);
+                        c_graph_data.lock().remove(&ke);
                         c_change_notify.notify_waiters();
                     }
                 }
 
-                // Release graph.data before signaling sync waiters.
-                // Lock ordering: sync waiters acquire change_signal.0 then (briefly) data;
-                // the callback holds data then acquires change_signal.0 — so we must drop
-                // data first to ensure the two locks are never held simultaneously.
-                drop(graph_data_guard);
+                // graph.data is released above before signaling sync waiters.
+                // Lock ordering: sync waiters acquire change_signal.0 then (briefly) data,
+                // so the callback must never hold data while acquiring change_signal.0.
                 c_change_signal.1.notify_all();
             })
             .wait()?;
@@ -659,9 +689,21 @@ impl Graph {
         // Query existing liveliness tokens from all connected sessions
         // This is crucial for cross-context discovery where entities from other sessions
         // were created before this session started
+        //
+        // IMPORTANT: use a large-capacity FIFO handler here. `liveliness().get()` replays
+        // every currently-live token matching the pattern *synchronously*, on this calling
+        // thread, before this call returns control to the `while let Ok(reply) = replies.recv()`
+        // loop below. Each matching token becomes a `Reply` pushed onto the handler's bounded
+        // channel (zenoh's default capacity is 256, see zenoh::api::session::API_DATA_RECEPTION_CHANNEL_SIZE).
+        // In a system with many active peers/nodes, the number of live tokens can exceed that
+        // default capacity; the synchronous replay then blocks trying to push onto a channel
+        // that nothing is draining yet (draining only starts after this call returns) — a
+        // deterministic self-deadlock, not a race, once token count > channel capacity. Using
+        // an oversized capacity here avoids it without needing an upstream zenoh change.
         let replies = session
             .liveliness()
             .get(&c_liveliness_pattern)
+            .with(zenoh::handlers::FifoChannel::new(65536))
             .timeout(std::time::Duration::from_secs(3))
             .wait()?;
 
@@ -669,7 +711,7 @@ impl Graph {
         // Filter current-session entities: add_local_entity() already inserted them, so
         // re-inserting from the query reply is redundant. Mirrors rmw_zenoh_cpp which passes
         // ignore_from_current_session=true for query replies.
-        // Ros2Dds endpoints (node: None) carry no z_id and are never filtered.
+        // Endpoints without node identity carry no z_id and are never filtered.
         let mut reply_count = 0;
         let mut filtered_count = 0;
         while let Ok(reply) = replies.recv() {

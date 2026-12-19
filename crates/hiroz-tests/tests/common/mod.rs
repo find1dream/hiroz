@@ -1,4 +1,8 @@
+pub mod buffer_rmw;
+
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -23,6 +27,111 @@ impl ProcessGuard {
             child: Some(child),
             name: name.to_string(),
         }
+    }
+}
+
+/// Concurrently drains a child's piped `stdout` and `stderr` so they can be
+/// reported when the child fails.
+///
+/// A test that spawns an external process and discards its diagnostics can only
+/// report *that* the process failed, never why. `ros2 run` writes its reason to
+/// stderr, so a test which asserts on an exit status must capture both streams
+/// and surface them in the failure message.
+///
+/// **Draining concurrently is what makes piping safe.** A pipe nobody reads
+/// fills, and the child then blocks writing to it — which would convert a fast
+/// failure into whatever timeout the caller's wait loop uses. One reader thread
+/// per stream removes that coupling: they run until EOF, which arrives when the
+/// child exits.
+pub struct OutputCapture {
+    stdout: Arc<std::sync::Mutex<String>>,
+    stderr: Arc<std::sync::Mutex<String>>,
+    readers: Vec<thread::JoinHandle<()>>,
+}
+
+#[allow(dead_code)]
+impl OutputCapture {
+    /// Takes the child's piped handles and starts draining them immediately.
+    ///
+    /// Call directly after `spawn`, before any wait loop. A stream that was not
+    /// piped contributes nothing.
+    pub fn start(child: &mut Child) -> Self {
+        use std::io::{BufRead, BufReader, Read};
+
+        fn drain<R: Read + Send + 'static>(
+            stream: Option<R>,
+            sink: Arc<std::sync::Mutex<String>>,
+        ) -> Option<thread::JoinHandle<()>> {
+            let stream = stream?;
+            Some(thread::spawn(move || {
+                // Append line by line rather than reading to EOF in one call, so
+                // [`OutputCapture::snapshot`] can observe a still-running child.
+                // A process that never exits on its own — a subscriber, say —
+                // would otherwise yield nothing until it was killed.
+                //
+                // A read error is not worth failing over: the caller is already
+                // reporting a failure and this is supplementary detail.
+                for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                    if let Ok(mut sink) = sink.lock() {
+                        sink.push_str(&line);
+                        sink.push('\n');
+                    }
+                }
+            }))
+        }
+
+        let stdout = Arc::new(std::sync::Mutex::new(String::new()));
+        let stderr = Arc::new(std::sync::Mutex::new(String::new()));
+        let readers = [
+            drain(child.stdout.take(), stdout.clone()),
+            drain(child.stderr.take(), stderr.clone()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+
+        Self {
+            stdout,
+            stderr,
+            readers,
+        }
+    }
+
+    /// Everything captured so far on **both** streams, without waiting for the
+    /// child.
+    ///
+    /// For a process that does not exit on its own — a subscriber that runs
+    /// until it is signalled — this is the only way to assert on what it
+    /// printed. [`Self::finish`] would block until the reader threads see EOF.
+    ///
+    /// Both streams are included because **ROS 2 logging goes to stderr by
+    /// default**: an `RCLCPP_INFO` line such as the listener's `I heard` is not
+    /// on stdout unless `RCUTILS_LOGGING_USE_STDOUT` is set. Asserting on stdout
+    /// alone silently observes an empty buffer and reads as "the node received
+    /// nothing".
+    pub fn snapshot(&self) -> String {
+        let out = self.stdout.lock().map(|s| s.clone()).unwrap_or_default();
+        let err = self.stderr.lock().map(|s| s.clone()).unwrap_or_default();
+        format!("{out}{err}")
+    }
+
+    /// Joins the reader threads and renders both streams as a printable block.
+    ///
+    /// Call only once the child has exited, so the readers have reached EOF.
+    pub fn finish(self) -> String {
+        for reader in self.readers {
+            let _ = reader.join();
+        }
+        let mut block = String::new();
+        for (label, sink) in [("stdout", &self.stdout), ("stderr", &self.stderr)] {
+            let text = sink.lock().map(|s| s.clone()).unwrap_or_default();
+            if text.trim().is_empty() {
+                block.push_str(&format!("--- child {label}: <empty> ---\n"));
+            } else {
+                block.push_str(&format!("--- child {label} ---\n{}\n", text.trim_end()));
+            }
+        }
+        block
     }
 }
 
@@ -96,6 +205,11 @@ impl TestRouter {
     /// then drops the listener before handing the port to Zenoh. This avoids
     /// PID-derived port collisions when multiple test binaries run in parallel.
     pub fn new() -> Self {
+        Self::with_config(|_| {})
+    }
+
+    /// Like [`TestRouter::new`], with `configure` applied to the router config before it opens.
+    pub fn with_config(configure: impl Fn(&mut zenoh::Config)) -> Self {
         // Ask the OS for a free port, release it, then let Zenoh bind it.
         // There is an inherent TOCTOU race between dropping the listener and
         // Zenoh binding the same port. We retry up to 5 times to handle the
@@ -128,10 +242,30 @@ impl TestRouter {
             // all connecting sessions as South and uses client-hat routing which can
             // suppress routing from zenoh-c 1.6.2 publishers to 1.9.0 client subscribers.
             let _ = config.insert_json5("gateway/south", "null");
+            configure(&mut config);
 
             match zenoh::open(config).wait() {
                 Ok(session) => {
-                    thread::sleep(Duration::from_millis(500));
+                    // Poll the router's TCP listener (40 * 50ms, ~2s budget)
+                    // instead of a blind fixed sleep; proceed anyway if it
+                    // never accepts (best-effort).
+                    let probe_addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+                    for _ in 0..40 {
+                        // connect_timeout caps each probe at 50ms; plain connect
+                        // could block on the OS timeout and blow the budget.
+                        if std::net::TcpStream::connect_timeout(
+                            &probe_addr,
+                            Duration::from_millis(50),
+                        )
+                        .is_ok()
+                        {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                    // TCP-accept only proves the listener is bound; short floor
+                    // covers the router's remaining routing/liveliness init.
+                    thread::sleep(Duration::from_millis(150));
                     println!("Zenoh router ready on {}", endpoint);
                     return Self {
                         port,
@@ -189,6 +323,34 @@ pub fn create_hiroz_context_with_endpoint(
 #[allow(dead_code)]
 pub fn wait_for_ready(duration: Duration) {
     thread::sleep(duration);
+}
+
+/// Wait until a ROS node named `node_name` is visible in the graph, or `timeout`
+/// elapses. Deterministic replacement for a blind `wait_for_ready` sleep before
+/// interacting with a just-spawned node: it returns as soon as the node is
+/// discoverable (proceeds early on the fast path) instead of always sleeping a
+/// fixed time. Returns whether the node appeared — callers may proceed either
+/// way, since the following operation carries its own discovery timeout.
+#[allow(dead_code)]
+pub fn wait_for_ros_node(node_name: &str, router: &TestRouter, timeout: Duration) -> bool {
+    let ctx = create_hiroz_context_with_router(router).expect("Failed to create probe context");
+    let start = std::time::Instant::now();
+    loop {
+        if ctx
+            .graph()
+            .get_node_names()
+            .iter()
+            .any(|(name, _ns)| name == node_name)
+        {
+            println!("Node '{node_name}' discovered after {:?}", start.elapsed());
+            return true;
+        }
+        if start.elapsed() >= timeout {
+            eprintln!("Node '{node_name}' not visible after {timeout:?}; proceeding");
+            return false;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// Deterministically wait for a service to be ready by polling with test requests
@@ -399,378 +561,84 @@ pub fn spawn_python_service_client(
     ProcessGuard::new(child, "python_service_client")
 }
 
-// ============================================================================
-// ros2dds Backend Interop Helpers (with zenoh-bridge-ros2dds)
-// ============================================================================
-
-/// Check if zenoh-bridge-ros2dds is available
-#[cfg(feature = "ros2dds-interop")]
+/// Holds a background producer (Zenoh entities) alive until this guard drops.
+/// Drop signals a stop flag and detaches the thread (no join, so a producer
+/// blocked in recv can't hang teardown) — so teardown is best-effort, not
+/// synchronous: the entities may briefly outlive the drop. Preferred over a
+/// fixed-duration sleep: too short and the entity vanishes before `hu` reads it;
+/// too long and the producer's client session reconnect-spins after `TestRouter`
+/// drops, stealing CPU from later serial tests.
 #[allow(dead_code)]
-pub fn check_zenoh_bridge_ros2dds_available() -> bool {
-    Command::new("zenoh-bridge-ros2dds")
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
+#[must_use = "binding must be kept alive (e.g. `let _producer = ...`); dropping it immediately tears the producer down"]
+pub struct ProducerGuard {
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
 }
 
-/// Spawn zenoh-bridge-ros2dds process
-///
-/// The bridge will:
-/// - Act as a Zenoh router (default behavior)
-/// - Bridge DDS traffic from ROS 2 nodes using CycloneDDS/FastDDS
-/// - Listen on the default Zenoh port (7447) for peer connections
-#[cfg(feature = "ros2dds-interop")]
-#[allow(dead_code)]
-pub fn spawn_zenoh_bridge_ros2dds() -> ProcessGuard {
-    use std::os::unix::process::CommandExt;
-
-    let child = Command::new("zenoh-bridge-ros2dds")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()
-        .expect("Failed to spawn zenoh-bridge-ros2dds");
-
-    // Give the bridge time to start up
-    thread::sleep(Duration::from_secs(2));
-
-    ProcessGuard::new(child, "zenoh-bridge-ros2dds")
-}
-
-/// Spawn zenoh-bridge-ros2dds with a specific listen endpoint
-#[cfg(feature = "ros2dds-interop")]
-#[allow(dead_code)]
-pub fn spawn_zenoh_bridge_ros2dds_with_endpoint(listen_endpoint: &str) -> ProcessGuard {
-    use std::os::unix::process::CommandExt;
-
-    let child = Command::new("zenoh-bridge-ros2dds")
-        .args(["-l", listen_endpoint])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()
-        .expect("Failed to spawn zenoh-bridge-ros2dds");
-
-    // Give the bridge time to start up
-    thread::sleep(Duration::from_secs(2));
-
-    ProcessGuard::new(child, "zenoh-bridge-ros2dds")
-}
-
-/// Spawn a ROS 2 demo_nodes_cpp talker using CycloneDDS (default DDS)
-#[cfg(feature = "ros2dds-interop")]
-#[allow(dead_code)]
-pub fn spawn_ros2_cyclone_talker() -> ProcessGuard {
-    use std::os::unix::process::CommandExt;
-
-    let child = Command::new("ros2")
-        .args(["run", "demo_nodes_cpp", "talker"])
-        .env("RMW_IMPLEMENTATION", "rmw_cyclonedds_cpp")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()
-        .expect("Failed to spawn ROS 2 CycloneDDS talker");
-
-    // Wait for the node to be ready
-    thread::sleep(Duration::from_secs(2));
-
-    ProcessGuard::new(child, "ros2_cyclone_talker")
-}
-
-/// Spawn a ROS 2 demo_nodes_cpp listener using CycloneDDS (default DDS)
-#[cfg(feature = "ros2dds-interop")]
-#[allow(dead_code)]
-pub fn spawn_ros2_cyclone_listener() -> ProcessGuard {
-    use std::os::unix::process::CommandExt;
-
-    let child = Command::new("ros2")
-        .args(["run", "demo_nodes_cpp", "listener"])
-        .env("RMW_IMPLEMENTATION", "rmw_cyclonedds_cpp")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()
-        .expect("Failed to spawn ROS 2 CycloneDDS listener");
-
-    // Wait for the node to be ready
-    thread::sleep(Duration::from_secs(2));
-
-    ProcessGuard::new(child, "ros2_cyclone_listener")
-}
-
-/// Create a hiroz context for ros2dds backend
-///
-/// This configures hiroz to use peer mode, which will discover
-/// zenoh-bridge-ros2dds via multicast scouting.
-#[cfg(feature = "ros2dds-interop")]
-#[allow(dead_code)]
-pub fn create_hiroz_context_ros2dds() -> hiroz::Result<hiroz::context::ZContext> {
-    use hiroz::context::ZContextBuilder;
-
-    ZContextBuilder::default()
-        .with_mode("peer")
-        .with_logging_enabled()
-        .build()
-}
-
-/// Create a hiroz context for ros2dds backend with a specific endpoint
-#[cfg(feature = "ros2dds-interop")]
-#[allow(dead_code)]
-pub fn create_hiroz_context_ros2dds_with_endpoint(
-    endpoint: &str,
-) -> hiroz::Result<hiroz::context::ZContext> {
-    use hiroz::context::ZContextBuilder;
-
-    ZContextBuilder::default()
-        .with_mode("client")
-        .with_connect_endpoints([endpoint])
-        .disable_multicast_scouting()
-        .with_logging_enabled()
-        .build()
-}
-
-/// Spawn a ROS 2 add_two_ints_server using CycloneDDS
-#[cfg(feature = "ros2dds-interop")]
-#[allow(dead_code)]
-pub fn spawn_ros2_cyclone_add_two_ints_server() -> ProcessGuard {
-    use std::os::unix::process::CommandExt;
-
-    let child = Command::new("ros2")
-        .args(["run", "demo_nodes_cpp", "add_two_ints_server"])
-        .env("RMW_IMPLEMENTATION", "rmw_cyclonedds_cpp")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()
-        .expect("Failed to spawn ROS 2 CycloneDDS add_two_ints_server");
-
-    // Wait for the service server to be ready
-    thread::sleep(Duration::from_secs(2));
-
-    ProcessGuard::new(child, "ros2_cyclone_add_two_ints_server")
-}
-
-/// Spawn a ROS 2 add_two_ints_client using CycloneDDS
-#[cfg(feature = "ros2dds-interop")]
-#[allow(dead_code)]
-pub fn spawn_ros2_cyclone_add_two_ints_client(a: i64, b: i64) -> ProcessGuard {
-    use std::os::unix::process::CommandExt;
-
-    let child = Command::new("ros2")
-        .args(["run", "demo_nodes_cpp", "add_two_ints_client"])
-        .args([&a.to_string(), &b.to_string()])
-        .env("RMW_IMPLEMENTATION", "rmw_cyclonedds_cpp")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()
-        .expect("Failed to spawn ROS 2 CycloneDDS add_two_ints_client");
-
-    ProcessGuard::new(child, "ros2_cyclone_add_two_ints_client")
-}
-
-// ============================================================================
-// Humble ↔ Jazzy Bridge Test Helpers
-// ============================================================================
-
-#[cfg(feature = "humble-jazzy-bridge-tests")]
-#[allow(dead_code)]
-mod humble_jazzy {
-    use super::*;
-
-    /// Return the path to the `humble-ros2` wrapper binary.
-    ///
-    /// The wrapper is provided by the `ros-bridge-interop` nix dev shell and its
-    /// path is exported as `HUMBLE_ROS2`.  Tests must run inside that shell.
-    fn humble_ros2_bin() -> String {
-        std::env::var("HUMBLE_ROS2").expect(
-            "HUMBLE_ROS2 env var not set — run tests inside the `ros-bridge-interop` nix shell",
-        )
-    }
-
-    /// Build the ZENOH_CONFIG_OVERRIDE string for a rmw_zenoh node to connect to `endpoint`.
-    fn rmw_zenoh_override(endpoint: &str) -> String {
-        format!("connect/endpoints=[\"{endpoint}\"];scouting/multicast/enabled=false")
-    }
-
-    /// Spawn a process using the `humble-ros2` wrapper with extra environment variables.
-    fn spawn_humble(args: &[&str], env: &[(&str, &str)]) -> ProcessGuard {
-        use std::os::unix::process::CommandExt;
-
-        let bin = humble_ros2_bin();
-        let name = args.join(" ");
-        let mut command = Command::new(&bin);
-        command
-            .args(args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0);
-        for (k, v) in env {
-            command.env(k, v);
+impl Drop for ProducerGuard {
+    fn drop(&mut self) {
+        // Signal stop, then detach: dropping a Zenoh session can block (async
+        // close during Tokio teardown), so joining here risks hanging the test
+        // thread. Detaching still stops the producer's active work immediately.
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            // Normally still running until we set `stop`. If already finished,
+            // the producer exited early (usually a panic) — surface it: join()
+            // on a finished thread returns immediately, and the panic would
+            // otherwise be swallowed and misdiagnosed as "entity never appeared".
+            if handle.is_finished()
+                && let Err(panic) = handle.join()
+            {
+                let msg = panic
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| panic.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "<non-string panic payload>".to_string());
+                eprintln!(
+                    "WARNING: test producer thread exited early (before teardown) \
+                     with a panic: {msg}. Downstream 'entity not discovered' \
+                     failures in this test are likely caused by this."
+                );
+            }
+            // Otherwise detach: the still-running thread's session teardown can
+            // block, and must not block the test thread.
         }
-        let child = command
-            .spawn()
-            .unwrap_or_else(|e| panic!("Failed to spawn humble-ros2 {name}: {e}"));
-        ProcessGuard::new(child, &format!("humble-ros2 {name}"))
-    }
-
-    /// Spawn a ROS 2 Humble demo_nodes_cpp talker using rmw_zenoh.
-    ///
-    /// The talker publishes `std_msgs/String` on the given `topic`.
-    pub fn spawn_humble_ros2_talker(endpoint: &str, topic: &str) -> ProcessGuard {
-        spawn_humble(
-            &[
-                "run",
-                "demo_nodes_cpp",
-                "talker",
-                "--ros-args",
-                "-r",
-                "__ns:=/",
-                "-r",
-                &format!("chatter:={topic}"),
-            ],
-            &[
-                ("RMW_IMPLEMENTATION", "rmw_zenoh_cpp"),
-                ("ZENOH_CONFIG_OVERRIDE", &rmw_zenoh_override(endpoint)),
-            ],
-        )
-    }
-
-    /// Spawn a ROS 2 Humble demo_nodes_cpp listener using rmw_zenoh.
-    pub fn spawn_humble_ros2_listener(endpoint: &str, topic: &str) -> ProcessGuard {
-        spawn_humble(
-            &[
-                "run",
-                "demo_nodes_cpp",
-                "listener",
-                "--ros-args",
-                "-r",
-                &format!("chatter:={topic}"),
-            ],
-            &[
-                ("RMW_IMPLEMENTATION", "rmw_zenoh_cpp"),
-                ("ZENOH_CONFIG_OVERRIDE", &rmw_zenoh_override(endpoint)),
-            ],
-        )
-    }
-
-    /// Spawn a ROS 2 Humble add_two_ints_server using rmw_zenoh.
-    pub fn spawn_humble_ros2_service_server(endpoint: &str) -> ProcessGuard {
-        spawn_humble(
-            &["run", "demo_nodes_cpp", "add_two_ints_server"],
-            &[
-                ("RMW_IMPLEMENTATION", "rmw_zenoh_cpp"),
-                ("ZENOH_CONFIG_OVERRIDE", &rmw_zenoh_override(endpoint)),
-            ],
-        )
-    }
-
-    /// Spawn a ROS 2 Humble fibonacci action server using rmw_zenoh.
-    pub fn spawn_humble_ros2_action_server(endpoint: &str) -> ProcessGuard {
-        spawn_humble(
-            &["run", "action_tutorials_cpp", "fibonacci_action_server"],
-            &[
-                ("RMW_IMPLEMENTATION", "rmw_zenoh_cpp"),
-                ("ZENOH_CONFIG_OVERRIDE", &rmw_zenoh_override(endpoint)),
-            ],
-        )
-    }
-
-    /// Run `ros2 topic list` in the Jazzy environment connected to `endpoint`.
-    ///
-    /// Returns the list of topic names (e.g. `["/chatter", "/rosout"]`).
-    /// Lines are filtered to keep only valid ROS topic names (start with `/`,
-    /// no spaces, no dots).
-    pub fn jazzy_topic_list(endpoint: &str) -> Vec<String> {
-        let override_str = rmw_zenoh_override(endpoint);
-        let output = Command::new("ros2")
-            .args(["topic", "list", "--spin-time", "5", "--no-daemon"])
-            .env("RMW_IMPLEMENTATION", "rmw_zenoh_cpp")
-            .env("ZENOH_CONFIG_OVERRIDE", &override_str)
-            .output()
-            .expect("failed to run `ros2 topic list` — is ros2cli available in PATH?");
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .map(|l| l.trim().to_string())
-            .filter(|l| l.starts_with('/') && !l.contains(' ') && !l.contains('.'))
-            .collect()
-    }
-
-    /// Run `ros2 topic list` in the Humble environment connected to `endpoint`.
-    ///
-    /// Returns the list of topic names.
-    pub fn humble_topic_list(endpoint: &str) -> Vec<String> {
-        let override_str = rmw_zenoh_override(endpoint);
-        let bin = humble_ros2_bin();
-        let output = Command::new(&bin)
-            .args(["topic", "list", "--spin-time", "5", "--no-daemon"])
-            .env("RMW_IMPLEMENTATION", "rmw_zenoh_cpp")
-            .env("ZENOH_CONFIG_OVERRIDE", &override_str)
-            .output()
-            .expect("failed to run humble `ros2 topic list`");
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .map(|l| l.trim().to_string())
-            .filter(|l| l.starts_with('/') && !l.contains(' ') && !l.contains('.'))
-            .collect()
-    }
-
-    /// Call the add_two_ints service once from a Humble node via rmw_zenoh, then exit.
-    pub fn spawn_humble_ros2_service_client(endpoint: &str) -> ProcessGuard {
-        spawn_humble(
-            &[
-                "service",
-                "call",
-                "/add_two_ints",
-                "example_interfaces/srv/AddTwoInts",
-                "{a: 3, b: 7}",
-            ],
-            &[
-                ("RMW_IMPLEMENTATION", "rmw_zenoh_cpp"),
-                ("ZENOH_CONFIG_OVERRIDE", &rmw_zenoh_override(endpoint)),
-            ],
-        )
-    }
-
-    /// Spawn the `hiroz-bridge` binary connecting both endpoints to the same router.
-    ///
-    /// Both `--humble-endpoint` and `--jazzy-endpoint` are set to `endpoint` since
-    /// the test router is shared between both distros.
-    pub fn spawn_bridge(endpoint: &str) -> ProcessGuard {
-        use std::os::unix::process::CommandExt;
-
-        // The bridge binary is built as part of the test workspace.
-        let bridge_bin = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent() // crates/hiroz-tests -> crates
-            .unwrap()
-            .parent() // crates -> workspace root
-            .unwrap()
-            .join("target/debug/hiroz-bridge");
-
-        let child = Command::new(&bridge_bin)
-            .args(["--humble-endpoint", endpoint])
-            .args(["--jazzy-endpoint", endpoint])
-            .env("RUST_LOG", std::env::var("RUST_LOG").unwrap_or_default())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .process_group(0)
-            .spawn()
-            .unwrap_or_else(|e| {
-                panic!(
-                    "Failed to spawn hiroz-bridge ({}): {e}",
-                    bridge_bin.display()
-                )
-            });
-
-        // Give the bridge time to start discovery.
-        thread::sleep(Duration::from_millis(500));
-        ProcessGuard::new(child, "hiroz-bridge")
     }
 }
 
-#[cfg(feature = "humble-jazzy-bridge-tests")]
-pub use humble_jazzy::*;
+/// Spawn a producer running `body` on a fresh Tokio runtime. `body` must poll
+/// the stop flag to hold entities alive (e.g.
+/// `while !stop.load(Ordering::Relaxed) { tokio::time::sleep(..).await }`) and
+/// exits, dropping them, when the returned guard drops. `body` is async, so
+/// tasks it spawns (e.g. an action-server handler) keep running while it holds.
+#[allow(dead_code)]
+pub fn spawn_producer<Fut>(
+    body: impl FnOnce(Arc<AtomicBool>) -> Fut + Send + 'static,
+) -> ProducerGuard
+where
+    Fut: std::future::Future<Output = ()>,
+{
+    let stop = Arc::new(AtomicBool::new(false));
+    let s = stop.clone();
+    let handle = thread::spawn(move || {
+        tokio::runtime::Runtime::new().unwrap().block_on(body(s));
+    });
+    ProducerGuard {
+        stop,
+        handle: Some(handle),
+    }
+}
+
+/// Convenience for a passive producer: build entities up front, then hold them
+/// alive until the guard drops. `build` runs inside the Tokio runtime.
+#[allow(dead_code)]
+pub fn spawn_holder<T: Send + 'static>(
+    build: impl FnOnce() -> T + Send + 'static,
+) -> ProducerGuard {
+    spawn_producer(|stop| async move {
+        let _held = build();
+        while !stop.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+}

@@ -189,96 +189,295 @@ fn convert_base_type(
     Ok(FieldType::Message(schema))
 }
 
-/// Resolve a message schema by ROS type name from locally installed `.msg`
-/// definitions, searching `$AMENT_PREFIX_PATH` — the same source `ros2 topic
-/// echo` uses. This works for arbitrary/custom message types as long as their
-/// package is sourced in the environment, without requiring the publisher to
-/// expose a type description service.
+/// Load a message schema for `type_name` (`pkg/msg/Name`) from `.msg` files on
+/// disk at runtime and register it in the global registry, resolving nested
+/// message fields recursively. Unlike live discovery, this needs no node on the
+/// topic — it is what lets `hu meter pub` publish to an empty topic, like
+/// `ros2 topic pub`. `.msg` files are located via `HIROZ_MSG_PATH` (see
+/// [`find_msg_file`]). Returns the cached schema if already registered, or
+/// `None` if the type cannot be found or parsed.
+#[cfg(feature = "dynamic-schema-loader")]
+pub fn load_schema(type_name: &str) -> Option<Arc<MessageSchema>> {
+    let in_progress = std::cell::RefCell::new(std::collections::HashSet::new());
+    load_schema_inner(type_name, &in_progress)
+}
+
+/// Like [`load_schema`], but also accepts the DDS-mangled form the graph
+/// reports for rmw_zenoh (`pkg::msg::dds_::Type_`).
 ///
-/// Accepts `"pkg/msg/Type"` or `"pkg/Type"`. Nested message fields are resolved
-/// recursively (bare references resolve within the same package). Returns
-/// `None` if the definition can't be found or parsed. Resolved schemas are
-/// cached in the global [`SchemaRegistry`].
+/// Kept for API compatibility with earlier versions of this fork; `.msg`
+/// files are searched in `HIROZ_MSG_PATH`, then `$AMENT_PREFIX_PATH`, then
+/// the definitions embedded in this binary.
 #[cfg(feature = "dynamic-schema-loader")]
 pub fn load_schema_from_ament(type_name: &str) -> Option<Arc<MessageSchema>> {
-    // Accept both ROS form ("pkg/msg/Type") and the DDS-mangled form the graph
-    // reports for rmw_zenoh ("pkg::msg::dds_::Type_").
     let ros_name = super::type_info::ros_type_name_from_dds(type_name);
-    let (package, name) = split_ros_type_name(&ros_name)?;
-    let canonical = format!("{package}/msg/{name}");
+    let (package, name) = split_msg_type(&ros_name)?;
+    load_schema(&format!("{package}/msg/{name}"))
+}
 
-    if let Some(existing) = get_schema(&canonical) {
-        return Some(existing);
+/// Recursive worker for [`load_schema`]. `in_progress` tracks the types whose
+/// resolution is on the current stack so a self-referential or mutually
+/// recursive `.msg` (malformed — well-formed ROS messages form a DAG) bails
+/// with a warning instead of recursing until the stack overflows: a cycle would
+/// otherwise re-enter here for a type that isn't registered yet, so the
+/// `get_schema` memo never hits.
+#[cfg(feature = "dynamic-schema-loader")]
+fn load_schema_inner(
+    type_name: &str,
+    in_progress: &std::cell::RefCell<std::collections::HashSet<String>>,
+) -> Option<Arc<MessageSchema>> {
+    if let Some(schema) = get_schema(type_name) {
+        return Some(schema);
     }
-
-    let path = find_msg_file(&package, &name)?;
-    let mut parsed = hiroz_codegen::parser::msg::parse_msg_file(&path, &package).ok()?;
-
-    // Unqualified message references (e.g. a sibling type, not `pkg/Type`)
-    // resolve within the same package.
+    let (package, name) = split_msg_type(type_name)?;
+    // File not on disk is a legitimate "try the next source" (live discovery),
+    // so return None quietly. Errors *after* a file is found are logged below,
+    // since a broken `.msg` masquerading as "not found" would be misleading.
+    // Disk first, so a user pointing HIROZ_MSG_PATH at their own definitions
+    // always wins over what this binary happens to have been built with.
+    let source = match find_msg_file(&package, &name) {
+        Some(path) => MsgSource::File(path),
+        None => MsgSource::Embedded(embedded_msg_source(&package, &name)?),
+    };
+    if !in_progress.borrow_mut().insert(type_name.to_string()) {
+        tracing::warn!("cyclic .msg definition for {type_name}; skipping schema load");
+        return None;
+    }
+    let parse_result = match &source {
+        MsgSource::File(path) => hiroz_codegen::parser::msg::parse_msg_file(path, &package),
+        // The path argument is only used for diagnostics; the bytes come from
+        // the embedded table.
+        MsgSource::Embedded(text) => hiroz_codegen::parser::msg::parse_msg_string(
+            text,
+            &package,
+            std::path::Path::new(&format!("<embedded>/{package}/msg/{name}.msg")),
+        ),
+    };
+    let mut parsed = match parse_result {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            tracing::warn!("failed to parse .msg for {type_name} from {source}: {e}");
+            in_progress.borrow_mut().remove(type_name);
+            return None;
+        }
+    };
+    // A nested field written unqualified (e.g. `Vector3` in geometry_msgs/Twist)
+    // is recorded by the parser with no package but refers to the *same* package;
+    // without this, `convert_base_type` rejects it and the whole load fails. The
+    // parser already qualifies the historical `Header` alias to std_msgs, and
+    // primitives short-circuit before the package is consulted, so defaulting
+    // every remaining unqualified field to the parent package is safe.
     for field in &mut parsed.fields {
-        if field.field_type.package.is_none()
-            && field.field_type.string_bound.is_none()
-            && !is_primitive_field_type(&field.field_type.base_type)
-        {
+        if field.field_type.package.is_none() {
             field.field_type.package = Some(package.clone());
         }
     }
-
-    let resolver = |pkg: &str, base: &str| -> Option<Arc<MessageSchema>> {
-        load_schema_from_ament(&format!("{pkg}/msg/{base}"))
+    // Resolve nested message-typed fields by loading them the same way; each
+    // recursive load registers itself, so the outer conversion sees them.
+    let resolver = |field_pkg: &str, field_type: &str| -> Option<Arc<MessageSchema>> {
+        load_schema_inner(&format!("{field_pkg}/msg/{field_type}"), in_progress)
     };
-
-    let schema = parsed_message_to_schema(&parsed, &resolver).ok()?;
+    let schema = match parsed_message_to_schema(&parsed, &resolver) {
+        Ok(schema) => schema,
+        Err(e) => {
+            tracing::warn!("failed to build schema for {type_name}: {e}");
+            in_progress.borrow_mut().remove(type_name);
+            return None;
+        }
+    };
+    in_progress.borrow_mut().remove(type_name);
     Some(register_schema(schema))
 }
 
-/// Split `"pkg/msg/Type"` or `"pkg/Type"` into `(package, type_name)`.
+/// Where a `.msg` definition came from, for diagnostics.
 #[cfg(feature = "dynamic-schema-loader")]
-fn split_ros_type_name(type_name: &str) -> Option<(String, String)> {
-    let parts: Vec<&str> = type_name.split('/').filter(|s| !s.is_empty()).collect();
+enum MsgSource {
+    File(std::path::PathBuf),
+    Embedded(&'static str),
+}
+
+#[cfg(feature = "dynamic-schema-loader")]
+impl std::fmt::Display for MsgSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MsgSource::File(p) => write!(f, "{}", p.display()),
+            MsgSource::Embedded(_) => write!(f, "the definitions built into this binary"),
+        }
+    }
+}
+
+/// The bundled `.msg` definitions, embedded as source text at build time.
+///
+/// Sorted by `pkg/msg/Name`, so the lookup below can binary-search.
+#[cfg(feature = "dynamic-schema-loader")]
+mod embedded {
+    include!(concat!(env!("OUT_DIR"), "/embedded_msgs.rs"));
+}
+
+/// Look up `<pkg>/msg/<Name>` among the definitions built into this binary.
+///
+/// This is what lets a downloaded `hu` decode a topic with no `HIROZ_MSG_PATH`
+/// set and no reachable type-description service — the case where discovery
+/// yields a type name and the disk has nothing to resolve it with.
+///
+/// Consulted **after** `HIROZ_MSG_PATH`, never before: a user who points that
+/// variable at their own definitions means it, and a stale embedded copy must
+/// not silently win over the messages their publisher was actually built from.
+#[cfg(feature = "dynamic-schema-loader")]
+fn embedded_msg_source(package: &str, name: &str) -> Option<&'static str> {
+    let key = format!("{package}/msg/{name}");
+    embedded::EMBEDDED_MSGS
+        .binary_search_by(|(k, _)| (*k).cmp(key.as_str()))
+        .ok()
+        .map(|i| embedded::EMBEDDED_MSGS[i].1)
+}
+
+/// Split `pkg/msg/Name` (or the shorthand `pkg/Name`) into `(package, name)`.
+#[cfg(feature = "dynamic-schema-loader")]
+fn split_msg_type(type_name: &str) -> Option<(String, String)> {
+    let parts: Vec<&str> = type_name.split('/').collect();
     match parts.as_slice() {
-        [pkg, _msg, name] => Some((pkg.to_string(), name.to_string())),
+        [pkg, "msg", name] => Some((pkg.to_string(), name.to_string())),
         [pkg, name] => Some((pkg.to_string(), name.to_string())),
         _ => None,
     }
 }
 
-/// Locate `<prefix>/share/<package>/msg/<name>.msg` across `$AMENT_PREFIX_PATH`.
+/// Find `<pkg>/msg/<Name>.msg` under `HIROZ_MSG_PATH`. Each colon-separated
+/// entry is tried as a prefix that contains packages
+/// (`<entry>/<pkg>/msg/<Name>.msg`, e.g. an ament `.../share`), and — only when
+/// the entry's own basename equals `pkg` — as the package directory itself
+/// (`<entry>/msg/<Name>.msg`). The basename guard is what keeps a request for
+/// `pkg_a/msg/Status` from silently resolving to an unrelated
+/// `pkg_b/msg/Status.msg` that happens to appear earlier in the path.
+///
+/// If `HIROZ_MSG_PATH` has no match, falls back to `$AMENT_PREFIX_PATH`
+/// (`<prefix>/share/<pkg>/msg/<Name>.msg`) — the same source `ros2 topic echo`
+/// uses, so custom message packages resolve as soon as their workspace is
+/// sourced.
 #[cfg(feature = "dynamic-schema-loader")]
 fn find_msg_file(package: &str, name: &str) -> Option<std::path::PathBuf> {
+    find_msg_file_in_hiroz_msg_path(package, name)
+        .or_else(|| find_msg_file_in_ament_prefix_path(package, name))
+}
+
+/// Locate `<prefix>/share/<package>/msg/<name>.msg` across `$AMENT_PREFIX_PATH`.
+#[cfg(feature = "dynamic-schema-loader")]
+fn find_msg_file_in_ament_prefix_path(package: &str, name: &str) -> Option<std::path::PathBuf> {
     let prefixes = std::env::var("AMENT_PREFIX_PATH").ok()?;
-    for prefix in prefixes.split(':').filter(|s| !s.is_empty()) {
-        let candidate = std::path::Path::new(prefix)
-            .join("share")
-            .join(package)
-            .join("msg")
-            .join(format!("{name}.msg"));
-        if candidate.is_file() {
-            return Some(candidate);
+    prefixes
+        .split(':')
+        .filter(|s| !s.is_empty())
+        .map(|prefix| {
+            std::path::Path::new(prefix)
+                .join("share")
+                .join(package)
+                .join("msg")
+                .join(format!("{name}.msg"))
+        })
+        .find(|candidate| candidate.is_file())
+}
+
+#[cfg(feature = "dynamic-schema-loader")]
+fn find_msg_file_in_hiroz_msg_path(package: &str, name: &str) -> Option<std::path::PathBuf> {
+    let msg_path = std::env::var("HIROZ_MSG_PATH").ok()?;
+    let file = format!("{name}.msg");
+    for entry in msg_path.split(':') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let base = std::path::Path::new(entry);
+        // Prefix layout: `package` is part of the path, so it can't cross packages.
+        let as_prefix = base.join(package).join("msg").join(&file);
+        if as_prefix.is_file() {
+            return Some(as_prefix);
+        }
+        // Package-directory layout: valid only if this entry IS the package's dir.
+        if base.file_name().and_then(|n| n.to_str()) == Some(package) {
+            let as_package = base.join("msg").join(&file);
+            if as_package.is_file() {
+                return Some(as_package);
+            }
         }
     }
     None
 }
 
-#[cfg(feature = "dynamic-schema-loader")]
-fn is_primitive_field_type(base: &str) -> bool {
-    matches!(
-        base,
-        "bool"
-            | "int8"
-            | "byte"
-            | "int16"
-            | "int32"
-            | "int64"
-            | "uint8"
-            | "char"
-            | "uint16"
-            | "uint32"
-            | "uint64"
-            | "float32"
-            | "float64"
-            | "string"
-            | "wstring"
-    )
+#[cfg(all(test, feature = "dynamic-schema-loader"))]
+mod embedded_tests {
+    use super::*;
+
+    /// The table is what makes a downloaded `hu` able to decode anything, so an
+    /// empty one is a silent regression: every lookup would simply miss and the
+    /// behaviour would fall back to today's "no .msg found".
+    #[test]
+    fn the_embedded_table_is_not_empty_and_is_sorted() {
+        assert!(
+            !embedded::EMBEDDED_MSGS.is_empty(),
+            "no bundled .msg definitions were embedded; \
+             the build script found no assets directory"
+        );
+        assert!(
+            embedded::EMBEDDED_MSGS.windows(2).all(|w| w[0].0 < w[1].0),
+            "the embedded table must be sorted and duplicate-free: binary_search relies on it"
+        );
+    }
+
+    /// std_msgs/msg/String is the type the documented quick start echoes, and
+    /// the one the G2 measurement showed failing on a default install.
+    #[test]
+    fn a_common_type_resolves_from_the_embedded_definitions() {
+        let src = embedded_msg_source("std_msgs", "String")
+            .expect("std_msgs/msg/String must be embedded");
+        assert!(
+            src.contains("string data"),
+            "embedded source does not look like the real definition: {src:?}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_type_is_a_miss_not_a_panic() {
+        assert!(embedded_msg_source("no_such_pkg", "Nope").is_none());
+    }
+
+    /// Disk must win over the embedded copy. A user who sets HIROZ_MSG_PATH
+    /// means it, and their publisher may have been built from definitions that
+    /// differ from the ones this binary was compiled with.
+    #[test]
+    #[serial_test::serial]
+    fn a_definition_on_disk_wins_over_the_embedded_one() {
+        let dir = std::env::temp_dir().join(format!("hiroz-embed-{}", std::process::id()));
+        let msg_dir = dir.join("std_msgs").join("msg");
+        std::fs::create_dir_all(&msg_dir).unwrap();
+        // Deliberately NOT the real definition, so resolving it proves the disk
+        // copy was used rather than the embedded one.
+        std::fs::write(
+            msg_dir.join("String.msg"),
+            "string data\nint32 sentinel_field\n",
+        )
+        .unwrap();
+
+        let found = find_msg_file("std_msgs", "String");
+        let restore = std::env::var("HIROZ_MSG_PATH").ok();
+        assert!(
+            found.is_none() || restore.is_some(),
+            "test environment already has HIROZ_MSG_PATH pointing somewhere"
+        );
+
+        unsafe { std::env::set_var("HIROZ_MSG_PATH", &dir) };
+        let path = find_msg_file("std_msgs", "String")
+            .expect("the on-disk definition must be found first");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("sentinel_field"),
+            "HIROZ_MSG_PATH did not take precedence over the embedded table"
+        );
+
+        match restore {
+            Some(v) => unsafe { std::env::set_var("HIROZ_MSG_PATH", v) },
+            None => unsafe { std::env::remove_var("HIROZ_MSG_PATH") },
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

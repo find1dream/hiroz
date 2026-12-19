@@ -42,8 +42,6 @@ pub struct RawServiceClient {
     pub(crate) sn: AtomicUsize,
     pub(crate) gid: GidArray,
     pub(crate) inner: zenoh::query::Querier<'static>,
-    pub(crate) tx: flume::Sender<zenoh::sample::Sample>,
-    pub(crate) rx: flume::Receiver<zenoh::sample::Sample>,
     pub(crate) _key_expr: zenoh::key_expr::KeyExpr<'static>,
     /// Liveliness token — kept alive so that rmw_zenoh_cpp service servers can
     /// observe this client via Zenoh liveliness.
@@ -60,14 +58,29 @@ impl RawServiceClient {
     }
 
     /// Send a request and wait for the response with a timeout.
-    pub fn call_raw(&self, request: &[u8], timeout: Duration) -> Result<Vec<u8>, String> {
-        let tx = self.tx.clone();
-        let attachment = self.new_attachment();
+    ///
+    /// On timeout this returns [`crate::error::Error::Timeout`] so callers (in
+    /// particular the C FFI entry points) can map it to a distinct
+    /// [`ErrorCode::ServiceTimeout`](crate::ffi::ErrorCode::ServiceTimeout)
+    /// instead of a generic failure code.
+    pub fn call_raw(
+        &self,
+        request: &[u8],
+        timeout: Duration,
+    ) -> Result<Vec<u8>, crate::error::Error> {
+        // Each call gets its own reply channel. Zenoh delivers a query's replies
+        // only to the callback registered on that `get()`, so a private channel
+        // keeps each call's reply to itself: a reply that arrives after its call
+        // has returned (e.g. after a timeout) finds the receiver already dropped
+        // and is discarded, rather than leaking into the next call as it would on
+        // a channel shared across calls. Capacity 1 keeps the first reply and
+        // drops any extras — a unary service call needs exactly one.
+        let (tx, rx) = flume::bounded(1);
 
         self.inner
             .get()
             .payload(request.to_vec())
-            .attachment(attachment)
+            .attachment(self.new_attachment())
             .callback(move |reply| match reply.into_result() {
                 Ok(sample) => {
                     let _ = tx.try_send(sample);
@@ -77,12 +90,17 @@ impl RawServiceClient {
                 }
             })
             .wait()
-            .map_err(|e| format!("Failed to send query: {}", e))?;
+            .map_err(|e| crate::error::Error::Other(format!("Failed to send query: {}", e)))?;
 
-        let sample = self
-            .rx
-            .recv_timeout(timeout)
-            .map_err(|e| format!("Timeout waiting for response: {}", e))?;
+        let sample = rx.recv_timeout(timeout).map_err(|e| match e {
+            // No reply before the deadline, or the query finalized with no reply
+            // buffered — the latter happens when there is no matching server, so
+            // the callback (and its sender) is dropped. Both mean this call got no
+            // response, which is a service timeout.
+            flume::RecvTimeoutError::Timeout | flume::RecvTimeoutError::Disconnected => {
+                crate::error::Error::Timeout(timeout)
+            }
+        })?;
 
         Ok(sample.payload().to_bytes().to_vec())
     }
@@ -198,7 +216,7 @@ pub unsafe extern "C" fn hiroz_service_client_create(
                 inner: Box::new(raw_client),
             })),
             Err(e) => {
-                tracing::warn!("hiroz: Failed to create service client: {}", e);
+                ffi_warn!("hiroz: Failed to create service client: {}", e);
                 std::ptr::null_mut()
             }
         }
@@ -236,9 +254,13 @@ pub unsafe extern "C" fn hiroz_service_client_call(
                 *response_data = Box::into_raw(boxed) as *mut u8;
                 ErrorCode::Success as i32
             }
+            Err(crate::error::Error::Timeout(elapsed)) => {
+                ffi_warn!("hiroz: Service call timed out after {:?}", elapsed);
+                ErrorCode::ServiceTimeout as i32
+            }
             Err(e) => {
-                tracing::warn!("hiroz: Service call failed: {}", e);
-                -1
+                ffi_warn!("hiroz: Service call failed: {}", e);
+                ErrorCode::ServiceCallFailed as i32
             }
         }
     }
@@ -322,7 +344,7 @@ pub unsafe extern "C" fn hiroz_service_server_create(
             match node_ref.create_raw_service_server(service_str, type_name_str, type_hash_str) {
                 Ok(s) => s,
                 Err(e) => {
-                    tracing::warn!("hiroz: Failed to create service server: {}", e);
+                    ffi_warn!("hiroz: Failed to create service server: {}", e);
                     return std::ptr::null_mut();
                 }
             };

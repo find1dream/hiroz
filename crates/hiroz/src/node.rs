@@ -3,6 +3,11 @@ use std::{sync::Arc, time::Duration};
 use tracing::{debug, info, warn};
 use zenoh::{Result, Session, Wait, liveliness::LivelinessToken};
 
+// Only the FFI action paths below mangle a type name. This import therefore
+// carries the same gate as the code that uses it.
+#[cfg(feature = "ffi")]
+use hiroz_schema::type_name::dds_from_namespace;
+
 #[cfg(feature = "ffi")]
 use crate::ffi::publisher::RawPublisher;
 use crate::{
@@ -11,7 +16,7 @@ use crate::{
     cache::ZCacheBuilder,
     context::{GlobalCounter, RemapRules},
     dynamic::{
-        DiscoveredTopicSchema, DynPubBuilder, DynSub, DynSubBuilder, DynamicMessage,
+        DiscoveredTopicSchema, DynPubBuilder, DynSub, DynSubBuilder, DynamicError, DynamicMessage,
         DynamicSerdeCdrSerdes, MessageSchema, SchemaDiscovery, TypeDescriptionService,
         discovered_schema_type_info, schema_type_info,
     },
@@ -23,6 +28,7 @@ use crate::{
         service::{ParameterService, ParameterServiceConfig},
     },
     pubsub::{ZPubBuilder, ZSubBuilder},
+    ros_msg::MessageTypeInfo,
     service::{ZClientBuilder, ZServerBuilder},
 };
 
@@ -47,6 +53,7 @@ pub struct ZNode {
     pub(crate) clock: crate::time::ZClock,
     pub(crate) shm_config: Option<Arc<crate::shm::ShmConfig>>,
     pub(crate) keyexpr_format: hiroz_protocol::KeyExprFormat,
+    pub(crate) subscriber_options: crate::SubscriberOptions,
     /// Optional type description service for this node.
     /// Enabled via `ZNodeBuilder::with_type_description_service()`.
     /// The service uses callback mode and requires no background task.
@@ -82,9 +89,22 @@ pub struct ZNodeBuilder {
     pub(crate) enable_parameters: bool,
     /// Initial parameter overrides applied at declaration time.
     pub(crate) parameter_overrides: std::collections::HashMap<String, ParameterValue>,
+    pub(crate) subscriber_options: crate::SubscriberOptions,
 }
 
 impl ZNodeBuilder {
+    /// Set the defaults for every subscriber that this node creates, cache and raw subscribers
+    /// included. A setting on a subscriber builder replaces the default for that subscriber. A
+    /// subscriber that the node creates for itself keeps the choice that the node makes for it:
+    /// the status subscriber of an action client always stays out, and the feedback subscriber of
+    /// a typed action client follows the default.
+    ///
+    /// See [`SubscriberOptions`](crate::SubscriberOptions) for the options.
+    pub fn with_subscriber_options(mut self, options: crate::SubscriberOptions) -> Self {
+        self.subscriber_options = options;
+        self
+    }
+
     pub fn with_namespace<S: AsRef<str>>(mut self, namespace: S) -> Self {
         self.namespace = normalize_node_namespace(namespace.as_ref());
         self
@@ -135,6 +155,15 @@ impl ZNodeBuilder {
     /// // Static publishers also auto-register when their message type provides
     /// // MessageTypeInfo::message_schema() (e.g. generated hiroz messages).
     /// ```
+    ///
+    /// # Why this is opt-in, and why you probably want it
+    ///
+    /// ROS 2 (rclcpp/rclpy) serves the equivalent service by default, and
+    /// hiroz's own RMW layer forces it on for every node it creates. A plain
+    /// hiroz node does not: it must opt in here. Without it, runtime-typed
+    /// consumers that have no compiled knowledge of the message — `hu meter
+    /// echo`, dynamic subscribers, bridges — cannot obtain the schema and
+    /// therefore cannot decode this node's messages.
     pub fn with_type_description_service(mut self) -> Self {
         self.enable_type_desc_service = true;
         self
@@ -226,13 +255,12 @@ impl Builder for ZNodeBuilder {
         // Create type description service if enabled
         let type_desc_service = if self.enable_type_desc_service {
             debug!("[NOD] Creating type description service");
-            let service = TypeDescriptionService::new(
+            let service = TypeDescriptionService::new_with_node(
                 self.session.clone(),
-                &self.name,
-                &self.namespace,
-                id,
+                node.clone(),
                 &self.counter,
                 &self.clock,
+                self.keyexpr_format.clone(),
             )?;
 
             info!("[NOD] TypeDescriptionService created (callback mode)");
@@ -248,12 +276,16 @@ impl Builder for ZNodeBuilder {
             let service = ParameterService::new(ParameterServiceConfig {
                 session: self.session.clone(),
                 graph: self.graph.clone(),
+                domain_id: self.domain_id,
+                keyexpr_format: self.keyexpr_format.clone(),
                 node_name: &self.name,
                 namespace: &self.namespace,
+                enclave: &node.enclave,
                 node_id: id,
                 counter: &self.counter,
                 clock: &self.clock,
                 overrides: self.parameter_overrides,
+                type_desc_service: type_desc_service.as_ref(),
             })?;
             info!("[NOD] ParameterService created");
             Some(service)
@@ -272,7 +304,8 @@ impl Builder for ZNodeBuilder {
             remap_rules: self.remap_rules,
             clock: self.clock,
             shm_config: self.shm_config,
-            keyexpr_format: self.keyexpr_format,
+            keyexpr_format: self.keyexpr_format.clone(),
+            subscriber_options: self.subscriber_options,
             type_desc_service,
             parameter_service,
         })
@@ -288,7 +321,7 @@ impl ZNode {
     /// automatically registered for `GetTypeDescription` discovery.
     ///
     /// The topic name will be qualified according to ROS 2 rules:
-    /// - Absolute topics (starting with '/') are used as-is
+    /// - Absolute topics (starting with '/') are validated and used as given
     /// - Private topics (starting with '~') are expanded to /<namespace>/<node_name>/<topic>
     /// - Relative topics are expanded to /<namespace>/<topic>
     pub fn create_pub<T>(&self, topic: &str) -> ZPubBuilder<T, T::Serdes>
@@ -342,9 +375,11 @@ impl ZNode {
             clock: self.clock.clone(),
             with_attachment: true,
             shm_config: self.shm_config.clone(),
-            keyexpr_format: self.keyexpr_format,
+            keyexpr_format: self.keyexpr_format.clone(),
             dyn_schema: None,
             encoding: None,
+            locality: None,
+            intra_process_only: false,
             _phantom_data: Default::default(),
         }
     }
@@ -353,7 +388,7 @@ impl ZNode {
     /// If T implements WithTypeInfo, type information will be automatically populated
     ///
     /// The topic name will be qualified according to ROS 2 rules:
-    /// - Absolute topics (starting with '/') are used as-is
+    /// - Absolute topics (starting with '/') are validated and used as given
     /// - Private topics (starting with '~') are expanded to /<namespace>/<node_name>/<topic>
     /// - Relative topics are expanded to /<namespace>/<topic>
     pub fn create_sub<T>(&self, topic: &str) -> ZSubBuilder<T, T::Serdes>
@@ -361,7 +396,19 @@ impl ZNode {
         T: ZMessage + WithTypeInfo,
     {
         debug!("[NOD] Creating subscriber: topic={}", topic);
-        self.create_sub_impl(topic, Some(T::type_info()))
+        // Register the schema with this node's type-description service (mirroring
+        // create_pub) so a typed subscriber is itself a valid schema source — a
+        // consumer that answers GetTypeDescription for its subscribed type, as
+        // ROS 2 nodes do. This is what lets `hu meter pub` resolve the schema
+        // from a topic that only has a subscriber.
+        let schema = T::message_schema();
+        if let Some(schema) = &schema {
+            self.register_schema_with_type_description_service(schema);
+        }
+        let mut builder = self.create_sub_impl(topic, Some(T::type_info()));
+        // `None` without a schema: such a subscriber cannot tell, so `Auto` joins it.
+        builder.has_buffer_fields = schema.map(|schema| schema.has_buffer_fields());
+        builder
     }
 
     #[doc(hidden)]
@@ -387,10 +434,12 @@ impl ZNode {
             entity,
             session: self.session.clone(),
             graph: self.graph.clone(),
-            keyexpr_format: self.keyexpr_format,
+            keyexpr_format: self.keyexpr_format.clone(),
             dyn_schema: None,
             locality: None,
             expected_encoding: None,
+            options: self.subscriber_options,
+            has_buffer_fields: None,
             _phantom_data: Default::default(),
         }
     }
@@ -429,22 +478,41 @@ impl ZNode {
             "[NOD] Creating cache: topic={}, capacity={}",
             topic, capacity
         );
-        let sub_builder = self.create_sub_impl(topic, Some(T::type_info()));
+        let mut sub_builder = self.create_sub_impl(topic, Some(T::type_info()));
+        // The rule of `create_sub`. A cache does not call `create_sub`, because that also registers
+        // the type-description service.
+        sub_builder.has_buffer_fields = T::message_schema().map(|schema| schema.has_buffer_fields());
         ZCacheBuilder::new(sub_builder, capacity)
     }
 
-    /// Create a service for the given service name
-    /// If T is a tuple (Req, Resp) where both implement WithTypeInfo, type information will be automatically populated
+    /// Create a service for the given service name.
+    ///
+    /// If the type-description service is enabled and the Request/Response types
+    /// carry a runtime schema (generated ROS 2 message types do), both are
+    /// registered with it so [`discover_service_schema`](ZNode::discover_service_schema)
+    /// can resolve them via live `get_type_description` queries; otherwise
+    /// discovery for this service won't resolve.
     ///
     /// The service name will be qualified according to ROS 2 rules:
-    /// - Absolute service names (starting with '/') are used as-is
+    /// - Absolute service names (starting with '/') are validated and used as given
     /// - Private service names (starting with '~') are expanded to /<namespace>/<node_name>/<service>
     /// - Relative service names are expanded to /<namespace>/<service>
     pub fn create_service<T>(&self, name: &str) -> ZServerBuilder<T>
     where
         T: ZService + ServiceTypeInfo,
+        T::Request: WithTypeInfo,
+        T::Response: WithTypeInfo,
     {
         debug!("[NOD] Creating service: name={}", name);
+        // Mirror create_pub<T>'s auto-registration so discover_service_schema can
+        // resolve Request/Response via get_type_description instead of the
+        // (otherwise-empty) global SchemaRegistry.
+        if let Some(schema) = T::Request::message_schema() {
+            self.register_schema_with_type_description_service(&schema);
+        }
+        if let Some(schema) = T::Response::message_schema() {
+            self.register_schema_with_type_description_service(&schema);
+        }
         self.create_service_impl(name, Some(T::service_type_info()))
     }
 
@@ -468,7 +536,7 @@ impl ZNode {
             entity,
             session: self.session.clone(),
             clock: self.clock.clone(),
-            keyexpr_format: self.keyexpr_format,
+            keyexpr_format: self.keyexpr_format.clone(),
             _phantom_data: Default::default(),
         }
     }
@@ -477,7 +545,7 @@ impl ZNode {
     /// If T is a tuple (Req, Resp) where both implement WithTypeInfo, type information will be automatically populated
     ///
     /// The service name will be qualified according to ROS 2 rules:
-    /// - Absolute service names (starting with '/') are used as-is
+    /// - Absolute service names (starting with '/') are validated and used as given
     /// - Private service names (starting with '~') are expanded to /<namespace>/<node_name>/<service>
     /// - Relative service names are expanded to /<namespace>/<service>
     pub fn create_client<T>(&self, name: &str) -> ZClientBuilder<T>
@@ -508,7 +576,7 @@ impl ZNode {
             entity,
             session: self.session.clone(),
             clock: self.clock.clone(),
-            keyexpr_format: self.keyexpr_format,
+            keyexpr_format: self.keyexpr_format.clone(),
             querier_timeout: Duration::from_secs(10),
             _phantom_data: Default::default(),
         }
@@ -585,7 +653,9 @@ impl ZNode {
     }
 
     /// Create a raw subscriber for FFI (no type safety)
-    /// Returns a RawSubscriber that must be kept alive as long as the subscription is active
+    /// Returns a RawSubscriber that must be kept alive as long as the subscription is active.
+    /// It follows the node default for the CPU buffer group, as
+    /// [`ZNode::create_raw_subscriber_with_qos`] does.
     #[cfg(feature = "ffi")]
     pub fn create_raw_subscriber<F>(
         &self,
@@ -601,6 +671,10 @@ impl ZNode {
     }
 
     /// Create a raw subscriber for FFI with optional QoS
+    ///
+    /// It uses the buffer group of the node default, `BufferGroup::Auto` unless
+    /// [`ZNodeBuilder::with_subscriber_options`] says otherwise. Use
+    /// [`ZNode::create_raw_subscriber_with_group`] to choose for one subscriber.
     #[cfg(feature = "ffi")]
     pub fn create_raw_subscriber_with_qos<F>(
         &self,
@@ -609,6 +683,77 @@ impl ZNode {
         type_hash: &str,
         callback: F,
         qos: Option<crate::qos::QosProfile>,
+    ) -> Result<crate::ffi::subscriber::RawSubscriber>
+    where
+        F: Fn(&[u8]) + Send + Sync + 'static,
+    {
+        self.create_raw_subscriber_with_group(
+            topic,
+            type_name,
+            type_hash,
+            callback,
+            qos,
+            self.subscriber_options.buffer_group,
+        )
+    }
+
+    /// Create a raw subscriber for FFI that joins rmw_zenoh's CPU buffer group when `group`
+    /// asks for it.
+    ///
+    /// A raw subscriber has no message schema, so `Auto` and `Cpu` both join: two exact
+    /// subscriptions, the base key and `<key>/_buf_cpu`, then a token ending `backends:cpu:`. One
+    /// callback serves both keys. `Off`, a transient-local QoS and a custom key expression format
+    /// stay out: the base key only, and no token. A caller that knows its message type can join
+    /// only on buffer topics with [`ZNode::create_raw_subscriber_with_buffer_fields`].
+    #[cfg(feature = "ffi")]
+    pub fn create_raw_subscriber_with_group<F>(
+        &self,
+        topic: &str,
+        type_name: &str,
+        type_hash: &str,
+        callback: F,
+        qos: Option<crate::qos::QosProfile>,
+        group: crate::BufferGroup,
+    ) -> Result<crate::ffi::subscriber::RawSubscriber>
+    where
+        F: Fn(&[u8]) + Send + Sync + 'static,
+    {
+        self.create_raw_subscriber_with_buffer_fields(
+            topic, type_name, type_hash, callback, qos, group, None,
+        )
+    }
+
+    /// Create a raw subscriber for FFI that joins rmw_zenoh's CPU buffer group when `group` and
+    /// `has_buffer_fields` ask for it.
+    ///
+    /// `has_buffer_fields` is the caller's claim about the message type. `Some(true)` means the type
+    /// has an unbounded `uint8[]` or `char[]` field, directly or nested. `Some(false)` means it has
+    /// none. `None` means the caller does not know. hiroz cannot check the claim. A caller that
+    /// has a [`MessageSchema`](crate::dynamic::MessageSchema) can pass
+    /// `Some(schema.has_buffer_fields())`. That method also counts an unbounded `byte[]`, which
+    /// `rmw_zenoh_cpp` does not, so pass your own flag for an exact answer.
+    ///
+    /// Only `BufferGroup::Auto` reads the flag. `Auto` with `None` or `Some(true)` joins, as
+    /// [`ZNode::create_raw_subscriber_with_group`] does. `Auto` with `Some(false)` stays out: it
+    /// declares the base key only and no token, so ROS tools do not list it. `Cpu` joins and `Off`
+    /// stays out whatever the flag says. A transient-local QoS or a custom key expression format
+    /// stays out under every setting.
+    ///
+    /// A wrong `Some(true)` costs one extra join and loses no data. A wrong `Some(false)` on a
+    /// buffer topic is the dangerous direction: the subscriber declares no token, so a
+    /// buffer-aware publisher never writes to it, and it receives nothing on that topic without an
+    /// error. Pass `Cpu` when you are not sure.
+    #[cfg(feature = "ffi")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_raw_subscriber_with_buffer_fields<F>(
+        &self,
+        topic: &str,
+        type_name: &str,
+        type_hash: &str,
+        callback: F,
+        qos: Option<crate::qos::QosProfile>,
+        group: crate::BufferGroup,
+        has_buffer_fields: Option<bool>,
     ) -> Result<crate::ffi::subscriber::RawSubscriber>
     where
         F: Fn(&[u8]) + Send + Sync + 'static,
@@ -639,17 +784,50 @@ impl ZNode {
         };
 
         let topic_ke = self.keyexpr_format.topic_key_expr(&entity)?;
-        let subscriber = self
-            .session
-            .declare_subscriber((*topic_ke).clone())
-            .callback(move |sample| {
-                let payload = sample.payload().to_bytes();
-                callback(&payload);
-            })
-            .advanced();
-        let subscriber = apply_transient_local_sub(subscriber, &entity.qos).wait()?;
+        let key_expr = (*topic_ke).clone();
 
-        Ok(crate::ffi::subscriber::RawSubscriber { inner: subscriber })
+        let group_key = crate::buffer_group::joined_group_key(
+            group,
+            has_buffer_fields,
+            &self.keyexpr_format,
+            &entity,
+            key_expr.as_str(),
+        );
+
+        // A joined subscriber declares two exact subscriptions, the base key and the group key,
+        // both before the token. One callback serves both.
+        let shared = std::sync::Arc::new(move |sample: zenoh::sample::Sample| {
+            callback(&sample.payload().to_bytes())
+        });
+        let group_sub = crate::pubsub::declare_group_subscription(
+            &self.session,
+            group_key.as_deref(),
+            None,
+            &shared,
+        )?;
+        let h = shared.clone();
+        let builder = self
+            .session
+            .declare_subscriber(key_expr.clone())
+            .callback(move |sample: zenoh::sample::Sample| h(sample))
+            .advanced();
+        let subscriber = apply_transient_local_sub(builder, &entity.qos).wait()?;
+        let token = if group_key.is_some() {
+            Some(crate::buffer_group::declare_token(
+                &self.session,
+                &self.keyexpr_format,
+                &entity,
+                true,
+            )?)
+        } else {
+            None
+        };
+
+        Ok(crate::ffi::subscriber::RawSubscriber::new(
+            token,
+            subscriber,
+            group_sub,
+        ))
     }
 
     /// Create a raw service client for FFI (no type safety)
@@ -691,8 +869,6 @@ impl ZNode {
             .timeout(std::time::Duration::from_secs(10))
             .wait()?;
 
-        let (tx, rx) = flume::bounded(10);
-
         // Declare liveliness token so rmw_zenoh_cpp service servers can observe this client.
         let lv_ke = self
             .keyexpr_format
@@ -708,8 +884,6 @@ impl ZNode {
             gid: crate::entity::endpoint_gid(&entity)
                 .expect("service client always has node identity"),
             inner,
-            tx,
-            rx,
             _key_expr: key_expr,
             _lv_token: lv_token,
             qualified_service,
@@ -803,21 +977,30 @@ impl ZNode {
         // Compute DDS-style type names required by rmw_zenoh_cpp's graph discovery.
         // action_type is e.g. "example_interfaces/action/Fibonacci" → package="example_interfaces", name="Fibonacci"
         let (pkg, aname) = split_action_type(action_type);
-        let send_goal_type = format!("{}::action::dds_::{}_SendGoal_", pkg, aname);
-        let get_result_type = format!("{}::action::dds_::{}_GetResult_", pkg, aname);
-        let cancel_goal_type = "action_msgs::srv::dds_::CancelGoal_";
-        let feedback_type_dds = format!("{}::action::dds_::{}_FeedbackMessage_", pkg, aname);
+        let action_ns = format!("{pkg}::action");
+        let send_goal_type = dds_from_namespace(&action_ns, &format!("{aname}_SendGoal"));
+        let get_result_type = dds_from_namespace(&action_ns, &format!("{aname}_GetResult"));
+        let cancel_goal_type = dds_from_namespace("action_msgs::srv", "CancelGoal");
+        let feedback_type_dds =
+            dds_from_namespace(&action_ns, &format!("{aname}_FeedbackMessage"));
 
         let send_goal_client =
             self.create_raw_service_client(&send_goal_service, &send_goal_type, goal_hash)?;
         let get_result_client =
             self.create_raw_service_client(&get_result_service, &get_result_type, result_hash)?;
         let cancel_goal_client =
-            self.create_raw_service_client(&cancel_goal_service, cancel_goal_type, "")?;
+            self.create_raw_service_client(&cancel_goal_service, &cancel_goal_type, "")?;
 
-        // Feedback subscriber (no-op callback for now; Go handles via polling or separate mechanism)
-        let feedback_sub =
-            self.create_raw_subscriber(&feedback_topic, &feedback_type_dds, feedback_hash, |_| {})?;
+        // Feedback subscriber (no-op callback for now; Go handles via polling or separate mechanism).
+        // Its callback reads nothing, so it stays out of the buffer group.
+        let feedback_sub = self.create_raw_subscriber_with_group(
+            &feedback_topic,
+            &feedback_type_dds,
+            feedback_hash,
+            |_| {},
+            None,
+            crate::BufferGroup::Off,
+        )?;
 
         Ok(crate::ffi::action::RawActionClient {
             send_goal_client,
@@ -851,22 +1034,24 @@ impl ZNode {
         // Compute DDS-style type names required by rmw_zenoh_cpp's graph discovery.
         // action_type is e.g. "example_interfaces/action/Fibonacci" → package="example_interfaces", name="Fibonacci"
         let (pkg, aname) = split_action_type(action_type);
-        let send_goal_type = format!("{}::action::dds_::{}_SendGoal_", pkg, aname);
-        let get_result_type = format!("{}::action::dds_::{}_GetResult_", pkg, aname);
-        let cancel_goal_type = "action_msgs::srv::dds_::CancelGoal_";
-        let feedback_type_dds = format!("{}::action::dds_::{}_FeedbackMessage_", pkg, aname);
-        let status_type_dds = "action_msgs::msg::dds_::GoalStatusArray_";
+        let action_ns = format!("{pkg}::action");
+        let send_goal_type = dds_from_namespace(&action_ns, &format!("{aname}_SendGoal"));
+        let get_result_type = dds_from_namespace(&action_ns, &format!("{aname}_GetResult"));
+        let cancel_goal_type = dds_from_namespace("action_msgs::srv", "CancelGoal");
+        let feedback_type_dds =
+            dds_from_namespace(&action_ns, &format!("{aname}_FeedbackMessage"));
+        let status_type_dds = dds_from_namespace("action_msgs::msg", "GoalStatusArray");
 
         let send_goal_server =
             self.create_raw_service_server(&send_goal_service, &send_goal_type, goal_hash)?;
         let get_result_server =
             self.create_raw_service_server(&get_result_service, &get_result_type, result_hash)?;
         let cancel_goal_server =
-            self.create_raw_service_server(&cancel_goal_service, cancel_goal_type, "")?;
+            self.create_raw_service_server(&cancel_goal_service, &cancel_goal_type, "")?;
 
         let feedback_pub =
             self.create_raw_publisher(&feedback_topic, &feedback_type_dds, feedback_hash)?;
-        let status_pub = self.create_raw_publisher(&status_topic, status_type_dds, "")?;
+        let status_pub = self.create_raw_publisher(&status_topic, &status_type_dds, "")?;
 
         Ok(crate::ffi::action::RawActionServer {
             send_goal_server,
@@ -952,6 +1137,20 @@ impl ZNode {
     /// Access this node's clock.
     pub fn clock(&self) -> &crate::time::ZClock {
         &self.clock
+    }
+
+    // ========================================================================
+    // Advanced API
+    // ========================================================================
+
+    /// Returns the key expression format used by this node.
+    pub fn keyexpr_format(&self) -> hiroz_protocol::KeyExprFormat {
+        self.keyexpr_format.clone()
+    }
+
+    /// Allocates and returns the next unique entity ID from this node's counter.
+    pub fn next_entity_id(&self) -> usize {
+        self.counter.increment()
     }
 
     // ========================================================================
@@ -1078,6 +1277,116 @@ impl ZNode {
             .map_err(|e| zenoh::Error::from(e.to_string()))
     }
 
+    /// Like [`discover_topic_schema`](ZNode::discover_topic_schema), but resolves
+    /// the schema from a subscriber when no publisher is present. Used by
+    /// `hu meter pub`, whose target topic usually only has a consumer.
+    pub async fn discover_topic_schema_including_subscribers(
+        &self,
+        topic: &str,
+        discovery_timeout: Duration,
+    ) -> Result<DiscoveredTopicSchema> {
+        SchemaDiscovery::new(self, discovery_timeout)
+            .discover_including_subscribers(topic)
+            .await
+            .map_err(|e| zenoh::Error::from(e.to_string()))
+    }
+
+    /// Resolve a service's request and response schemas via live discovery.
+    ///
+    /// Service analogue of [`discover_topic_schema`](ZNode::discover_topic_schema):
+    /// finds a node serving `service_name` in the graph and queries its
+    /// `~get_type_description` service for `request_type_name` and
+    /// `response_type_name`. Type-hash validation is skipped (the caller usually
+    /// only has the service's composite hash, not the per-type hashes).
+    ///
+    /// # Arguments
+    ///
+    /// * `service_name` — qualified per the same rules as
+    ///   [`create_service`](ZNode::create_service)/[`create_client`](ZNode::create_client).
+    /// * `request_type_name` / `response_type_name` — the `msg`-namespaced schema
+    ///   names codegen registers, e.g. `example_interfaces/msg/AddTwoIntsRequest`
+    ///   (not `/srv/`-namespaced).
+    /// * `timeout` — applied per phase (the graph wait, then each of the two
+    ///   `get_type_description` calls), so worst-case is `3 * timeout`.
+    pub async fn discover_service_schema(
+        &self,
+        service_name: &str,
+        request_type_name: &str,
+        response_type_name: &str,
+        timeout: Duration,
+    ) -> std::result::Result<(Arc<MessageSchema>, Arc<MessageSchema>), DynamicError> {
+        let qualified_service =
+            crate::topic_name::qualify_service_name(service_name, self.namespace(), self.name())
+                .map_err(|error| {
+                    DynamicError::SchemaNotFound(format!("Failed to qualify service name: {error}"))
+                })?;
+
+        // A serving node's liveliness token may not have reached our graph yet;
+        // wait (event-driven) for a service server that exposes a node identity —
+        // we need a concrete node to query for the type description.
+        self.graph
+            .wait_until(timeout, |g| {
+                g.get_entities_by_service(EndpointKind::Service, &qualified_service)
+                    .iter()
+                    .any(|e| matches!(e.as_ref(), Entity::Endpoint(ep) if ep.node.is_some()))
+            })
+            .await;
+
+        // Re-read once to extract the node, distinguishing "present but no node
+        // identity" from "no server at all" for a clearer error.
+        let entities = self
+            .graph
+            .get_entities_by_service(EndpointKind::Service, &qualified_service);
+        let mut saw_endpoint = false;
+        let found = entities.iter().find_map(|entity| match entity.as_ref() {
+            Entity::Endpoint(endpoint) => {
+                saw_endpoint = true;
+                endpoint.node.clone()
+            }
+            _ => None,
+        });
+        let node = match found {
+            Some(node) => node,
+            None if saw_endpoint => {
+                return Err(DynamicError::SchemaNotFound(format!(
+                    "Service server(s) for {} are present but expose no node \
+                     identity; cannot query their schema",
+                    qualified_service
+                )));
+            }
+            None => {
+                return Err(DynamicError::SchemaNotFound(format!(
+                    "No service server found for: {}",
+                    qualified_service
+                )));
+            }
+        };
+
+        let candidate = |type_name: &str| crate::dynamic::discovery::TopicSchemaCandidate {
+            node_name: node.name.clone(),
+            namespace: node.namespace.clone(),
+            type_name: type_name.to_string(),
+            type_hash: String::new(),
+        };
+
+        let (request_schema, _) = crate::dynamic::type_description_client::query_type_description(
+            self,
+            &candidate(request_type_name),
+            timeout,
+            false,
+        )
+        .await?;
+        let (response_schema, _) = crate::dynamic::type_description_client::query_type_description(
+            self,
+            &candidate(response_type_name),
+            timeout,
+            false,
+        )
+        .await?;
+
+        Ok((request_schema, response_schema))
+    }
+
     /// Create a dynamic subscriber with automatic schema discovery.
     ///
     /// This method queries publishers on the topic for their type description
@@ -1088,7 +1397,7 @@ impl ZNode {
     /// combined with [`create_dyn_sub`] instead.
     ///
     /// The topic name will be qualified according to ROS 2 rules:
-    /// - Absolute topics (starting with '/') are used as-is
+    /// - Absolute topics (starting with '/') are validated and used as given
     /// - Private topics (starting with '~') are expanded to /<namespace>/<node_name>/<topic>
     /// - Relative topics are expanded to /<namespace>/<topic>
     ///
@@ -1145,7 +1454,7 @@ impl ZNode {
     /// * `schema` - The message schema for deserialization
     ///
     /// The topic name will be qualified according to ROS 2 rules:
-    /// - Absolute topics (starting with '/') are used as-is
+    /// - Absolute topics (starting with '/') are validated and used as given
     /// - Private topics (starting with '~') are expanded to /<namespace>/<node_name>/<topic>
     /// - Relative topics are expanded to /<namespace>/<topic>
     ///
