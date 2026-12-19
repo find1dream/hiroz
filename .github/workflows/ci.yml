@@ -35,11 +35,12 @@ env:
   # Rust toolchain of the macOS jobs. The rust-cache key includes the Rust
   # version, so a moving `stable` changes the key whenever the runner image
   # changes it. Keep this equal to the Rust pin in flake.nix.
-  MACOS_RUST_TOOLCHAIN: 1.91.0
+  MACOS_RUST_TOOLCHAIN: 1.100.1
   # Rust toolchain that builds the hu WASM plugins. The wasm32-wasip2 std of a
-  # newer rustc imports a newer WASI than the wasmtime inside hu provides, and
-  # hu then cannot load the plugin. Raise this only together with the wasmtime
-  # version in crates/hiroz-console/Cargo.toml. release.yml carries the same pin.
+  # newer rustc imports a newer WASI than the wasmtime inside hiroz-console
+  # provides, and it then cannot load the plugin. Raise this only together with
+  # the wasmtime version in crates/hiroz-console/Cargo.toml. release.yml and
+  # `rustToolchainWasm` in flake.nix carry the same pin.
   WASM_PLUGIN_TOOLCHAIN: 1.91.0
 
 jobs:

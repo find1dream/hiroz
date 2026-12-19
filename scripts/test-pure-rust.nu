@@ -243,6 +243,10 @@ def test-shm [] {
     run-cmd "cargo test --package hiroz --lib shm"
     # Integration-style unit tests (pub/sub with SHM)
     run-cmd "cargo test --package hiroz --test shm"
+    # Size-estimate regressions: they need an SHM pool larger than a runner's
+    # default memlock limit, so they are `#[ignore]`d everywhere else and run
+    # here, where the job raises memlock to unlimited.
+    run-cmd "cargo test --package hiroz --test shm_estimate_regression --test shm_selectivity -- --include-ignored"
     # Integration tests (validate shm_pointcloud2 example)
     # `hiroz-tests` has no featureless configuration (enforced by its build
     # script), so name the features even though shm_example itself is ungated.

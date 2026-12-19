@@ -45,7 +45,7 @@
           ];
         };
 
-        rustToolchain = pkgs.rust-bin.stable."1.91.0".default.override {
+        rustToolchain = pkgs.rust-bin.stable."1.100.1".default.override {
           extensions = [
             "rust-src"
             "rust-analyzer"
@@ -59,7 +59,19 @@
 
         # CI-only toolchain with the wasm32-wasip2 sysroot; kept separate so
         # everyday shells skip the ~100-500 MB sysroot download.
-        rustToolchainWasm = rustToolchain.override {
+        #
+        # Pinned separately from `rustToolchain`: the wasm32-wasip2 std of a
+        # newer rustc imports a newer WASI than the wasmtime inside
+        # hiroz-console provides, so plugins built with it fail to load. Keep
+        # this equal to WASM_PLUGIN_TOOLCHAIN in .github/workflows/ci.yml and
+        # raise it only together with the wasmtime version in
+        # crates/hiroz-console/Cargo.toml.
+        rustToolchainWasm = pkgs.rust-bin.stable."1.91.0".default.override {
+          extensions = [
+            "rust-src"
+            "rust-analyzer"
+            "llvm-tools-preview"
+          ];
           targets = [ "wasm32-wasip2" ];
         };
 

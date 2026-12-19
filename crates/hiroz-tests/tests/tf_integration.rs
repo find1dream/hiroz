@@ -10,13 +10,17 @@ mod common;
 use std::time::Duration;
 
 use common::{TestRouter, create_hiroz_context_with_endpoint};
-use hiroz::Builder;
-use hiroz::qos::{QosDurability, QosHistory, QosProfile, QosReliability};
-use hiroz::time::ZTime;
-use hiroz_msgs::builtin_interfaces::Time;
-use hiroz_msgs::geometry_msgs::{Quaternion, Transform, TransformStamped, Vector3};
-use hiroz_msgs::std_msgs::Header;
-use hiroz_msgs::tf2_msgs::TFMessage;
+use hiroz::{
+    Builder,
+    qos::{QosDurability, QosHistory, QosProfile, QosReliability},
+    time::ZTime,
+};
+use hiroz_msgs::{
+    builtin_interfaces::Time,
+    geometry_msgs::{Quaternion, Transform, TransformStamped, Vector3},
+    std_msgs::Header,
+    tf2_msgs::TFMessage,
+};
 use hiroz_tf::{Buffer, StaticTransformBroadcaster, TransformBroadcaster, WaitError};
 
 fn make_tf(parent: &str, child: &str, sec: i32, x: f64) -> TransformStamped {

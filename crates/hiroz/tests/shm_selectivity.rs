@@ -10,19 +10,26 @@
 //! image estimates at the `ZMessage` trait default (~200 B) and would wrongly
 //! stay on the regular path, so `camera → used_shm=true` would fail.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
-use hiroz::context::ZContextBuilder;
-use hiroz::{Builder, ZBuf};
-use hiroz_msgs::sensor_msgs::{Image, PointCloud2, PointField};
-use hiroz_msgs::std_msgs::Header;
-use tracing::field::{Field, Visit};
-use tracing::span::{Attributes, Id, Record};
-use tracing::Subscriber;
-use tracing_subscriber::layer::{Context, Layer};
-use tracing_subscriber::prelude::*;
-use tracing_subscriber::registry::LookupSpan;
+use hiroz::{Builder, ZBuf, context::ZContextBuilder};
+use hiroz_msgs::{
+    sensor_msgs::{Image, PointCloud2, PointField},
+    std_msgs::Header,
+};
+use tracing::{
+    Subscriber,
+    field::{Field, Visit},
+    span::{Attributes, Id, Record},
+};
+use tracing_subscriber::{
+    layer::{Context, Layer},
+    prelude::*,
+    registry::LookupSpan,
+};
 use zenoh_buffers::buffer::Buffer; // ZBuf::len
 
 /// Threshold sized between a lidar cloud and a camera frame.
@@ -146,6 +153,10 @@ fn make_cloud_xy(num_points: usize) -> PointCloud2 {
 }
 
 #[test]
+// The 8 MB SHM pool exceeds a CI runner's default RLIMIT_MEMLOCK, so
+// zenoh-shm fails with ENOMEM before any hiroz code runs. Run by the
+// `test-shm` step (memlock=unlimited) via `--include-ignored`.
+#[ignore = "needs RLIMIT_MEMLOCK above the 8 MB SHM pool; run by test-shm"]
 fn camera_uses_shm_lidar_does_not() {
     let capture = ShmCapture::default();
     let subscriber = tracing_subscriber::registry().with(capture.clone());

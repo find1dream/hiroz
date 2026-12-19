@@ -27,18 +27,16 @@
 //! }
 //! ```
 
-use std::fmt;
-use std::num::NonZeroUsize;
-use std::sync::Arc;
-use std::time::Duration;
+use std::{fmt, num::NonZeroUsize, sync::Arc, time::Duration};
 
-use hiroz::msg::NativeCdrSerdes;
-use hiroz::node::ZNode;
-use hiroz::pubsub::ZSub;
-use hiroz::qos::{QosDurability, QosHistory, QosProfile, QosReliability};
-use hiroz::time::ZTime;
-use hiroz_msgs::geometry_msgs::TransformStamped;
-use hiroz_msgs::tf2_msgs::TFMessage;
+use hiroz::{
+    msg::NativeCdrSerdes,
+    node::ZNode,
+    pubsub::ZSub,
+    qos::{QosDurability, QosHistory, QosProfile, QosReliability},
+    time::ZTime,
+};
+use hiroz_msgs::{geometry_msgs::TransformStamped, tf2_msgs::TFMessage};
 use parking_lot::RwLock;
 use tokio::sync::Notify;
 
@@ -48,7 +46,6 @@ mod lookup;
 mod math;
 
 pub use broadcaster::{StaticTransformBroadcaster, TransformBroadcaster};
-
 use buffer::{BufferInner, DEFAULT_MAX_HISTORY};
 
 type TfSub = ZSub<TFMessage, (), NativeCdrSerdes<TFMessage>>;
